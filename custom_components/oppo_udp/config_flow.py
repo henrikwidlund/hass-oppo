@@ -29,6 +29,7 @@ from .const import (
 )
 from .magnetar_client import MagnetarClient, parse_mac
 from .oppo_client import OppoClient, PowerState
+from .streaming_client import ConnectResult
 
 if TYPE_CHECKING:
     from homeassistant.helpers.service_info.ssdp import SsdpServiceInfo
@@ -260,7 +261,7 @@ class OppoUDPConfigFlow(ConfigFlow, domain=DOMAIN):
             user_input[CONF_PORT] = MODEL_DEFAULT_PORTS[model]
         client = OppoClient(user_input[CONF_HOST], port=user_input[CONF_PORT], use_remote_framing=use_remote)
         try:
-            if await client.connect():
+            if await client.connect() is not ConnectResult.FAILED:
                 power_state = await client.query_power_status()
                 if power_state != PowerState.UNKNOWN:
                     return {}
@@ -269,8 +270,7 @@ class OppoUDPConfigFlow(ConfigFlow, domain=DOMAIN):
             _LOGGER.exception("Unexpected exception during connection test")
             return {"base": "cannot_connect"}
         finally:
-            # Always tear down - connect() may have left a partial transport
-            # open (e.g. if setsockopt failed after the writer was created).
+            # Always close the connection that the test opened.
             await client.disconnect()
 
     @staticmethod
@@ -291,7 +291,7 @@ class OppoUDPConfigFlow(ConfigFlow, domain=DOMAIN):
         port = user_input[CONF_PORT]
         client = MagnetarClient(user_input[CONF_HOST], user_input[CONF_MAC], port=port)
         try:
-            if await client.connect():
+            if await client.connect() is not ConnectResult.FAILED:
                 return {}
             return {"base": "cannot_connect"}
         except Exception:

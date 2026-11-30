@@ -68,6 +68,7 @@ from .const import (
 from .magnetar_client import MagnetarClient, MagnetarPlayState, MagnetarPushEvent, MagnetarVolumeUpdate
 from .oppo_client import OppoClient, PlaybackStatus, PowerState, RepeatMode
 from .oppo_http_client import query_music_play_info
+from .streaming_client import ConnectResult
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -159,42 +160,87 @@ def _parse_hhmmss(time_str: str) -> int | None:
 
 
 class _ReconnectScheduler:
-    """Reconnect-after-a-delay scheduling shared by the Oppo and Magnetar entities.
+    """Connection scheduling shared by the Oppo and Magnetar entities.
 
-    Both entities reconnect the same way (wait, then retry if still not
-    connected) but against a different client type, so this takes the
-    connection check and the reconnect action as callbacks instead of
-    depending on either entity.
+    Every attempt to start the streaming session of an entity runs through
+    this class: the first one (``run_now``) and each retry after a delay
+    (``schedule``). Both entities reconnect the same way (wait, then retry if
+    the streaming reader is still not running) but against a different client
+    type, so this takes the check and the connect action as callbacks instead
+    of depending on either entity.
+
+    The check is on the reader, not on the socket: a command can open the
+    socket again on its own, and that does not restart the streaming session.
     """
 
     def __init__(
         self,
         hass: HomeAssistant,
+        *,
         interval: float,
-        is_connected: Callable[[], bool],
+        is_streaming: Callable[[], bool],
         reconnect: Callable[[], Coroutine[Any, Any, None]],
+        task_name: str,
     ) -> None:
         self._hass = hass
         self._interval = interval
-        self._is_connected = is_connected
+        self._task_name = task_name
+        self._is_streaming = is_streaming
         self._reconnect = reconnect
         self._unsub: CALLBACK_TYPE | None = None
+        self._task: asyncio.Task[None] | None = None
+        self._stopped = False
 
     def schedule(self) -> None:
-        """Schedule a reconnection attempt, replacing any already pending."""
-        self.cancel()
+        """Schedule a reconnection attempt, replacing any pending one. Does nothing after ``stop()``."""
+        if self._stopped:
+            return
+        self._cancel_timer()
         self._unsub = async_call_later(self._hass, self._interval, HassJob(self._on_fire))
 
-    def cancel(self) -> None:
-        """Cancel any pending reconnection."""
+    async def stop(self) -> None:
+        """Cancel any pending or running reconnection and ignore later schedules."""
+        self._stopped = True
+        self._cancel_timer()
+        task = self._task
+        self._task = None
+        if task is not None and not task.done():
+            task.cancel()
+            # ``_handle_done`` logs other errors.
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+
+    def _cancel_timer(self) -> None:
         if self._unsub is not None:
             self._unsub()
             self._unsub = None
 
-    async def _on_fire(self, _now: datetime) -> None:
+    @callback
+    def run_now(self) -> None:
+        """Start a connection attempt at once, unless one already runs or ``stop()`` was called."""
+        if self._stopped or (self._task is not None and not self._task.done()):
+            return
+        self._cancel_timer()
+        task = self._hass.async_create_background_task(self._reconnect(), self._task_name)
+        task.add_done_callback(self._handle_done)
+        self._task = task
+
+    @callback
+    def _on_fire(self, _now: datetime) -> None:
         self._unsub = None
-        if not self._is_connected():
-            await self._reconnect()
+        if self._stopped or self._is_streaming():
+            return
+        # A running attempt schedules the next retry itself when it ends.
+        self.run_now()
+
+    def _handle_done(self, task: asyncio.Task[None]) -> None:
+        """Schedule a retry when an attempt ends without a running reader."""
+        if task.cancelled():
+            return
+        if (exc := task.exception()) is not None:
+            _LOGGER.error("Connection attempt %s failed", task.get_name(), exc_info=exc)
+        if not self._is_streaming():
+            self.schedule()
 
 
 class _ArtworkFetcher:
@@ -250,9 +296,10 @@ class _ArtworkFetcher:
         self._last_key = ()
         self.image_url = None
 
-    async def wait_for_pending(self) -> None:
-        """Await any in-flight fetch task's cancellation, for orderly teardown."""
+    async def close(self) -> None:
+        """Cancel any in-flight fetch, clear the image and wait until the fetch ends."""
         task = self._task
+        self.reset()
         if task is not None and not task.done():
             with contextlib.suppress(asyncio.CancelledError):
                 await task
@@ -373,7 +420,6 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
         # All player-derived state lives in a single snapshot object so a
         # rebuild can atomically swap it out without leaving any field stale.
         self._snapshot = _Snapshot()
-        self._streaming_active = False
         self._reconnect_scheduler: _ReconnectScheduler | None = None
         self._rebuild_in_progress = False
         self._rebuild_pending = False
@@ -387,6 +433,8 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
         # Pending verbose-mode task, kept so unload / a fresh power-on
         # transition can cancel the previous delayed SVM send.
         self._verbose_mode_task: asyncio.Task[None] | None = None
+        # Every task this entity starts, so removal can cancel them all.
+        self._tasks: set[asyncio.Task[None]] = set()
 
         # Album artwork - fetched async from MusicBrainz/Cover Art Archive,
         # only for models that expose track metadata (UDP-20X).
@@ -445,7 +493,7 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
     @override
     def available(self) -> bool:  # pyright: ignore [reportIncompatibleVariableOverride]
         """Return if the entity is currently available."""
-        return self._client.connected
+        return self._client.streaming
 
     @property
     @override
@@ -570,49 +618,58 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
     async def async_added_to_hass(self) -> None:
         """Run when entity is added to hass."""
         await super().async_added_to_hass()
+        # Home Assistant can add the same entity again after removing it.
+        self._client.reopen()
         self._reconnect_scheduler = _ReconnectScheduler(
-            self.hass, _RECONNECT_INTERVAL, lambda: self._client.connected, self._connect_and_stream
+            self.hass,
+            interval=_RECONNECT_INTERVAL,
+            is_streaming=lambda: self._client.streaming,
+            reconnect=self._connect_and_stream,
+            task_name=f"oppo_udp_reconnect[{self._client.host}]",
         )
         if self._supports_full_metadata or self._supports_http_metadata:
             self._artwork = _ArtworkFetcher(
                 self.hass, AlbumArtworkService(self.hass), self._client.host, self.async_write_ha_state
             )
-        await self._connect_and_stream()
+        self._reconnect_scheduler.run_now()
 
     @override
     async def async_will_remove_from_hass(self) -> None:
         """Run when entity is removed from hass."""
         if self._reconnect_scheduler is not None:
-            self._reconnect_scheduler.cancel()
-        # Snapshot the task before clearing so we can await its teardown
-        # below - `_cancel_verbose_mode_task` issues the cancel and drops
-        # the reference; the done-callback drains any exception.
-        pending_verbose = self._verbose_mode_task
-        self._cancel_verbose_mode_task()
-        if pending_verbose is not None and not pending_verbose.done():
-            with contextlib.suppress(asyncio.CancelledError):
-                await pending_verbose
-        if self._artwork is not None:
-            await self._artwork.wait_for_pending()
-        await self._client.stop_streaming()
+            await self._reconnect_scheduler.stop()
+        # Disconnect before cancelling the tasks: no new events arrive, and
+        # commands of running tasks fail at once.
         await self._client.disconnect()
+        self._verbose_mode_task = None
+        self._rebuild_in_progress = False
+        self._rebuild_pending = False
+        tasks = list(self._tasks)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        if self._artwork is not None:
+            await self._artwork.close()
+        # The entity object can be added again, so start that from a clean state.
+        self._reset_session_state()
 
     async def _connect_and_stream(self) -> None:
-        """Connect and start streaming updates, schedule reconnect on failure."""
-        if not await self._client.connect():
-            if self._reconnect_scheduler is not None:
-                self._reconnect_scheduler.schedule()
+        """Connect and start streaming updates. The scheduler retries if no reader runs at the end."""
+        if await self._client.connect() is ConnectResult.FAILED:
             return
 
         # Query initial state
         await self._fetch_initial_state()
+        if not self._client.connected:
+            return
         # Start the reader / dispatcher so streaming events can be received
         # even before we send the SVM command.
-        self._client.start_streaming(
+        await self._client.start_streaming(
             self._handle_streaming_event,
             on_disconnect=self._handle_disconnect,
         )
-        self._streaming_active = True
+        # Availability follows the reader, so write the state after the start attempt.
+        self.async_write_ha_state()
         # Verbose mode only makes sense to send while the player is on. If
         # it's off now, the UPW=on streaming event (or a future TURN_ON) will
         # trigger the SVM 3 command - provided verbose mode was set on a prior
@@ -633,6 +690,8 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
             else:
                 self._snapshot.power_state = fresh_power
                 self.async_write_ha_state()
+        if not self._client.streaming:
+            return
         if self._snapshot.power_state == PowerState.ON:
             self._schedule_ensure_verbose_mode()
         else:
@@ -775,7 +834,13 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
     @callback
     def _handle_disconnect(self) -> None:
         """Handle connection loss - mark unavailable and schedule reconnect."""
-        self._streaming_active = False
+        self._reset_session_state()
+        self.async_write_ha_state()
+        if self._reconnect_scheduler is not None:
+            self._reconnect_scheduler.schedule()
+
+    def _reset_session_state(self) -> None:
+        """Drop all state of the current session. Used on connection loss and on removal."""
         # Disconnect invalidates any in-flight delayed SVM send - drop it so
         # it can't fire against a freshly reconnected (and possibly off)
         # player.
@@ -788,9 +853,6 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
         # leaving metadata empty until some other invalidating event.
         self._snapshot = _Snapshot()
         self._reset_progress_cursor()
-        self.async_write_ha_state()
-        if self._reconnect_scheduler is not None:
-            self._reconnect_scheduler.schedule()
 
     @callback
     def _handle_streaming_event(self, event: tuple[str, str]) -> None:
@@ -875,7 +937,7 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
             # Player can renegotiate HDMI mid-playback (HDR↔SDR, Dolby Vision
             # fallback). Re-query HDR while a UHD disc is actively playing.
             if self._is_uhd_active_playback():
-                self.hass.async_create_task(self._refresh_hdr(), name=f"oppo_udp_refresh_hdr[{self._client.host}]")
+                self._create_task(self._refresh_hdr(), "oppo_udp_refresh_hdr")
 
         elif event_type == "time_code":
             self._handle_time_code_event(event[1])
@@ -907,23 +969,27 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
         end up with two delayed SVM sends racing.
         """
         self._cancel_verbose_mode_task()
-        task = self.hass.async_create_task(
-            self._ensure_verbose_mode(),
-            name=f"oppo_udp_ensure_verbose_mode[{self._client.host}]",
-        )
+        task = self._create_task(self._ensure_verbose_mode(), "oppo_udp_ensure_verbose_mode")
         # Consume the task result so a cancellation (or any stray exception
         # that escaped the body) does not surface as
         # "Task exception was never retrieved" in the event loop logs.
         task.add_done_callback(self._handle_verbose_mode_task_done)
         self._verbose_mode_task = task
 
+    def _create_task(self, coro: Coroutine[Any, Any, None], name: str) -> asyncio.Task[None]:
+        """Start a task that removal cancels."""
+        task = self.hass.async_create_task(coro, name=f"{name}[{self._client.host}]")
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        return task
+
     def _cancel_verbose_mode_task(self) -> None:
         """Cancel any pending verbose-mode task.
 
         The task drains itself via ``_handle_verbose_mode_task_done`` once
         cancellation lands, so callers in sync contexts don't need to await
-        it. ``async_will_remove_from_hass`` awaits it explicitly to make
-        teardown deterministic.
+        it. ``async_will_remove_from_hass`` awaits it with all other entity
+        tasks.
         """
         task = self._verbose_mode_task
         if task is not None and not task.done():
@@ -1002,7 +1068,7 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
             self._rebuild_pending = True
             return
         self._rebuild_in_progress = True
-        self.hass.async_create_task(self._rebuild_snapshot(), name=f"oppo_udp_rebuild_snapshot[{self._client.host}]")
+        self._create_task(self._rebuild_snapshot(), "oppo_udp_rebuild_snapshot")
 
     def _handle_time_code_event(self, value: str) -> None:
         """Handle a streaming time code event: ``<title> <chapter> <type> HH:MM:SS``.
@@ -1590,8 +1656,14 @@ class MagnetarMediaPlayer(MediaPlayerEntity, RestoreEntity):  # pyright: ignore[
         (e.g. the player is off at HA startup).
         """
         await super().async_added_to_hass()
+        # Home Assistant can add the same entity again after removing it.
+        self._client.reopen()
         self._reconnect_scheduler = _ReconnectScheduler(
-            self.hass, _RECONNECT_INTERVAL, lambda: self._client.connected, self._connect_and_stream
+            self.hass,
+            interval=_RECONNECT_INTERVAL,
+            is_streaming=lambda: self._client.streaming,
+            reconnect=self._connect_and_stream,
+            task_name=f"oppo_udp_reconnect[{self._client.host}]",
         )
         self._artwork = _ArtworkFetcher(
             self.hass, AlbumArtworkService(self.hass), self._client.host, self.async_write_ha_state
@@ -1599,8 +1671,8 @@ class MagnetarMediaPlayer(MediaPlayerEntity, RestoreEntity):  # pyright: ignore[
         last_state = await self.async_get_last_state()
         if last_state is not None:
             self._restore_state(last_state)
-        await self._connect_and_stream()
         self.async_write_ha_state()
+        self._reconnect_scheduler.run_now()
 
     def _restore_state(self, last_state: State) -> None:
         """Restore optimistic state from the previous run."""
@@ -1625,23 +1697,29 @@ class MagnetarMediaPlayer(MediaPlayerEntity, RestoreEntity):  # pyright: ignore[
             self._volume_level = float(volume)
 
     async def _connect_and_stream(self) -> None:
-        """Connect, enable the push channel, and start streaming; retry on failure."""
-        if not await self._client.connect():
+        """Connect, enable the push channel, and start streaming.
+
+        The scheduler retries if no reader runs at the end.
+        """
+        result = await self._client.connect()
+        if result is ConnectResult.FAILED:
             # There's no way to tell "player is off" from "player is unreachable
             # on the network" - treat both as off rather than leaving the last assumed
             # power state in place.
             self._power_state = PowerState.OFF
             self.async_write_ha_state()
-            if self._reconnect_scheduler is not None:
-                self._reconnect_scheduler.schedule()
             return
         # TCP connect succeeding doesn't mean the player is on - Magnetar's network
         # stack stays reachable in deep sleep, but doesn't respond to commands or
-        # send message, so we assume player is off as default when connectable
-        self._power_state = PowerState.OFF
-        self.async_write_ha_state()
+        # send messages, so we assume player is off as default when connectable.
+        # A socket that a command already opened keeps the state that command set.
+        if result is ConnectResult.OPENED:
+            self._power_state = PowerState.OFF
+            self.async_write_ha_state()
         await self._client.enable_metadata_push()
-        self._client.start_streaming(self._handle_push_event, on_disconnect=self._handle_disconnect)
+        if not self._client.connected:
+            return
+        await self._client.start_streaming(self._handle_push_event, on_disconnect=self._handle_disconnect)
 
     @callback
     def _handle_disconnect(self) -> None:
@@ -1649,6 +1727,13 @@ class MagnetarMediaPlayer(MediaPlayerEntity, RestoreEntity):  # pyright: ignore[
         `_connect_and_stream`), drop real now-playing data, and schedule a
         reconnect.
         """
+        self._reset_session_state()
+        self.async_write_ha_state()
+        if self._reconnect_scheduler is not None:
+            self._reconnect_scheduler.schedule()
+
+    def _reset_session_state(self) -> None:
+        """Drop all state of the push session. Used on connection loss and on removal."""
         self._power_state = PowerState.OFF
         self._push_active = False
         self._play_state = None
@@ -1661,9 +1746,6 @@ class MagnetarMediaPlayer(MediaPlayerEntity, RestoreEntity):  # pyright: ignore[
         self._media_duration = None
         if self._artwork is not None:
             self._artwork.reset()
-        self.async_write_ha_state()
-        if self._reconnect_scheduler is not None:
-            self._reconnect_scheduler.schedule()
 
     @callback
     def _handle_push_event(self, event: MagnetarPushEvent) -> None:
@@ -1740,11 +1822,12 @@ class MagnetarMediaPlayer(MediaPlayerEntity, RestoreEntity):  # pyright: ignore[
     async def async_will_remove_from_hass(self) -> None:
         """Run when entity is removed from hass."""
         if self._reconnect_scheduler is not None:
-            self._reconnect_scheduler.cancel()
-        if self._artwork is not None:
-            await self._artwork.wait_for_pending()
-        await self._client.stop_streaming()
+            await self._reconnect_scheduler.stop()
         await self._client.disconnect()
+        if self._artwork is not None:
+            await self._artwork.close()
+        # The entity object can be added again, so start that from a clean state.
+        self._reset_session_state()
 
     def _set_power(self, power: PowerState, playback: PlaybackStatus) -> None:
         """Set the assumed power/playback state and push it to Home Assistant."""

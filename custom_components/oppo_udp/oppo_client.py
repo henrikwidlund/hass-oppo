@@ -9,7 +9,7 @@ import logging
 import socket
 from typing import override
 
-from .streaming_client import StreamingTcpClient
+from .streaming_client import ConnectResult, StreamingTcpClient
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -171,16 +171,13 @@ class OppoClient(StreamingTcpClient[tuple[str, str]]):
         """
         super().__init__(host, port)
         self._use_remote_framing = use_remote_framing
-        self._lock = asyncio.Lock()
         self._last_command_time: float = 0.0
         self._pending_response: asyncio.Future[str | None] | None = None
         self._pending_command: str | None = None
 
-    async def connect(self) -> bool:
+    @override
+    async def _open_connection(self) -> bool:
         """Connect to the Oppo player."""
-        if self._connected and self._writer is not None:
-            return True
-
         try:
             self._reader, self._writer = await self._do_connect()
             # Disable Nagle's algorithm for immediate command delivery
@@ -219,15 +216,9 @@ class OppoClient(StreamingTcpClient[tuple[str, str]]):
                 timeout=DEFAULT_TIMEOUT,
             )
 
+    @override
     async def disconnect(self) -> None:
         """Disconnect from the Oppo player."""
-        self._stop_streaming_requested = True
-
-        await self._cancel_task(self._streaming_task)
-        self._streaming_task = None
-        await self._cancel_task(self._dispatcher_task)
-        self._dispatcher_task = None
-
         # Clear pending command/response state on explicit disconnect.
         pending = self._pending_response
         self._pending_response = None
@@ -236,23 +227,12 @@ class OppoClient(StreamingTcpClient[tuple[str, str]]):
             with contextlib.suppress(asyncio.InvalidStateError):
                 pending.set_result(None)
 
-        self._clear_event_queue()
-        self._streaming_callbacks.clear()
-
-        if self._writer:
-            try:
-                self._writer.close()
-                await self._writer.wait_closed()
-            except Exception:
-                _LOGGER.debug("Error closing writer during disconnect", exc_info=True)
-        self._writer = None
-        self._reader = None
-        self._connected = False
+        await super().disconnect()
 
     async def _send_command(self, command: str) -> str | None:
         """Send a command and wait for the response."""
         async with self._lock:
-            if not self._connected and not await self.connect():
+            if await self._connect_locked() is ConnectResult.FAILED:
                 return None
 
             # Rate limiting
@@ -271,7 +251,7 @@ class OppoClient(StreamingTcpClient[tuple[str, str]]):
 
             except OSError:
                 _LOGGER.exception("Error sending command %s", command)
-                self._connected = False
+                await self._drop_connection()
                 return None
 
             return response
@@ -284,7 +264,7 @@ class OppoClient(StreamingTcpClient[tuple[str, str]]):
 
         # Register pending command response before writing to avoid races with
         # fast replies being consumed by the streaming loop.
-        use_streaming_response = bool(self._streaming_task and not self._streaming_task.done())
+        use_streaming_response = self.streaming
         pending_response: asyncio.Future[str | None] | None = None
         if use_streaming_response:
             loop = asyncio.get_running_loop()
@@ -297,7 +277,7 @@ class OppoClient(StreamingTcpClient[tuple[str, str]]):
             self._writer.write(cmd_bytes)
             await self._writer.drain()
             self._last_command_time = asyncio.get_running_loop().time()
-        except Exception:
+        except BaseException:
             if self._pending_response is pending_response:
                 self._pending_response = None
             if self._pending_command == command:
@@ -343,7 +323,7 @@ class OppoClient(StreamingTcpClient[tuple[str, str]]):
             if response.startswith(("OK", "ER")) and (len(response) == 2 or response[2] == " "):
                 return "@" + response
         except asyncio.IncompleteReadError, OSError:
-            self._connected = False
+            await self._teardown_connection()
             return None
         else:
             return response
