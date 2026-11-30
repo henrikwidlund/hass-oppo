@@ -26,7 +26,7 @@ jobs:
           ISSUE_BODY: ${{ github.event.issue.body }}
         run: |
           # Both issue forms render the "Description" field as this heading.
-          if printf '%s\n' "$ISSUE_BODY" | tr -d '\r' | grep -qx '### Description'; then
+          if grep -qx '### Description' <<< "${ISSUE_BODY//$'\r'/}"; then
             echo "Template heading found"
             exit 0
           fi
