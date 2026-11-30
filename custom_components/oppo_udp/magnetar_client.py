@@ -26,7 +26,7 @@ import defusedxml.ElementTree as DefusedET
 
 from .const import MAGNETAR_PORT
 from .oppo_client import PowerState, enable_tcp_keepalive
-from .streaming_client import StreamingTcpClient
+from .streaming_client import ConnectResult, StreamingTcpClient
 
 if TYPE_CHECKING:
     from xml.etree.ElementTree import Element
@@ -244,13 +244,11 @@ class MagnetarClient(StreamingTcpClient[MagnetarPushEvent]):
         """Initialize the client."""
         super().__init__(host, port)
         self._mac = mac
-        self._lock = asyncio.Lock()
         self._last_command_time: float = 0.0
 
-    async def connect(self) -> bool:
+    @override
+    async def _open_connection(self) -> bool:
         """Open the control connection to the player."""
-        if self._connected and self._writer is not None:
-            return True
         try:
             self._reader, self._writer = await asyncio.wait_for(
                 asyncio.open_connection(self._host, self._port),
@@ -268,17 +266,6 @@ class MagnetarClient(StreamingTcpClient[MagnetarPushEvent]):
             return False
         else:
             return True
-
-    async def disconnect(self) -> None:
-        """Close the control connection."""
-        self._stop_streaming_requested = True
-        await self._cancel_task(self._streaming_task)
-        self._streaming_task = None
-        await self._cancel_task(self._dispatcher_task)
-        self._dispatcher_task = None
-        self._clear_event_queue()
-        self._streaming_callbacks.clear()
-        await self._teardown_connection()
 
     async def send_wake_on_lan(self) -> bool:
         """Broadcast a Wake-on-LAN magic packet to the configured MAC.
@@ -315,7 +302,7 @@ class MagnetarClient(StreamingTcpClient[MagnetarPushEvent]):
         is drained only to detect a dropped connection.
         """
         async with self._lock:
-            if not self._connected and not await self.connect():
+            if await self._connect_locked() is ConnectResult.FAILED:
                 return False
 
             now = asyncio.get_running_loop().time()
@@ -333,7 +320,7 @@ class MagnetarClient(StreamingTcpClient[MagnetarPushEvent]):
                 self._last_command_time = asyncio.get_running_loop().time()
             except OSError:
                 _LOGGER.debug("Error sending Magnetar command %s", command, exc_info=True)
-                await self._teardown_connection()
+                await self._drop_connection()
                 return False
             return True
 
