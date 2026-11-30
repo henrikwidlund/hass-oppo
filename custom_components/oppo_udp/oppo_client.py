@@ -738,6 +738,7 @@ class OppoClient(StreamingTcpClient[tuple[str, str]]):
                     frame = data.decode("latin-1").strip()
                     if not frame:
                         continue
+                    _LOGGER.debug("Received frame: %s", frame)
 
                     # Check if this is a command response (for pending commands)
                     if self._try_complete_pending_response(frame):
