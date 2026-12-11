@@ -67,10 +67,13 @@ Magnetar players mostly speak a fire-and-forget network-control protocol on TCP 
 
 ### Older Oppo players (BDP-83/93/95/103/105)
 
-These players share the Oppo command codes but use the IP `REMOTE <CODE>` framing on model-specific ports (BDP-83: 19999; BDP-93/95/103/105: 48360). Power, playback, volume (up/down/set/mute), repeat/shuffle and real-time streaming updates all work the same as on the UDP-20X. Some newer capabilities are not present in the older protocol:
+These players share the Oppo command codes but use the IP `REMOTE <CODE>` framing on model-specific ports (BDP-83: 19999; BDP-93/95/103/105: 48360). On most firmware, power, playback, volume (up/down/set/mute), repeat/shuffle and real-time streaming updates all work the same as on the UDP-20X. Some newer capabilities are not present in the older protocol:
 
 - **BDP-83 / BDP-93/95**: no input-source selection.
 - **BDP-103/105**: input-source selection is supported (see below).
+- **Firmware that ignores set commands**: some firmware (for example BDP-105 `10XEU-83-1226`) gives no reply to set commands with a parameter (`SVM`, `SVL`, `SIS`) over the network, so it also sends no status updates. On all pre-20X players the integration polls the state every 5 seconds until the first status update arrives. While it polls, it also reads the state right after a power-on from turn on or power toggle. When the player does not answer `SVL` or `SIS`, the integration:
+  - sets the volume with `VUP`/`VDN` steps. The service call fails with an error while muted, if the player is not on, if the volume level cannot be read or if the player does not accept a key;
+  - selects the input source (BDP-103/105) with the remote keys `SRC` (input menu), `NDN`/`NUP` and `SEL`. This stops playback. The service call fails with an error if the player is not on, if the player does not accept a key or if the current input cannot be read.
 - **All pre-20X**: no aspect-ratio, 3D or HDR (the players don't expose those queries). Track name/album/artist is available for these players too, but via a separate HTTP JSON API on port 436 rather than the telnet protocol (see [Protocol](#protocol)) - confirmed on BDP-103/105; BDP-83/93/95 support is untested but expected to work the same way, and fails silently (metadata just stays empty) if it doesn't.
 
 ## Requirements
@@ -86,9 +89,9 @@ These players share the Oppo command codes but use the IP `REMOTE <CODE>` framin
 
 This integration communicates with the player using the Oppo RS-232 and IP Control Protocol. UDP-20X players use `#CMD\r` framing on port 23; pre-20X players (BDP-83/93/95/103/105) use the IP `REMOTE CMD` framing on their model-specific ports. In both cases responses are received as `@OK value\r` or `@ER error\r`.
 
-The integration enables verbose mode 3 (detailed unsolicited status updates) so the player pushes state changes - including playback progress - in real-time without polling.
+The integration enables verbose mode 3 (detailed unsolicited status updates) so the player pushes state changes - including playback progress - in real-time without polling. Pre-20X players are polled until the first status update arrives (see [Older Oppo players](#older-oppo-players-bdp-839395103105)).
 
-Pre-20X players additionally expose track name/album/artist via a separate, proprietary HTTP JSON API on port 436 (undocumented by Oppo, reverse-engineered from their BDP-10x MediaControl mobile app). The integration queries it whenever the telnet status updates indicate track/disc info may have changed, rather than polling on a fixed interval.
+Pre-20X players additionally expose track name/album/artist via a separate, proprietary HTTP JSON API on port 436 (undocumented by Oppo, reverse-engineered from their BDP-10x MediaControl mobile app). The integration queries it whenever the telnet status updates indicate track/disc info may have changed, and on polls during audio playback while a player sends no status updates.
 
 Magnetar players use a different, undocumented protocol on port 8102 instead (see [Magnetar players](#magnetar-players)).
 
@@ -103,6 +106,8 @@ Magnetar players use a different, undocumented protocol on port 8102 instead (se
 - Optical
 - Coaxial
 - USB Audio
+
+_Optical, Coaxial and USB Audio are BDP-105 only._
 
 ### UDP-203
 - Blu-Ray Player

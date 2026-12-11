@@ -19,6 +19,7 @@ from homeassistant.components.media_player import (
 )
 from homeassistant.const import CONF_HOST, CONF_NAME, CONF_PORT
 from homeassistant.core import CALLBACK_TYPE, HassJob, HomeAssistant, State, callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_platform
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.event import async_call_later
@@ -79,6 +80,14 @@ _VERBOSE_MODE_POWER_ON_DELAY = 1.0
 # How long to wait before retrying the control connection after a failure.
 _RECONNECT_INTERVAL = 30
 
+# Pre-20X players: how often to poll the state while the player sends no
+# status updates.
+_POLL_INTERVAL = 5
+
+# Pre-20X players: wait between remote keys in the input source menu and
+# after the last key.
+_MENU_KEY_INTERVAL = 0.7
+
 # Threshold to not query movie data if we most likely are in a title screen
 # that doesn't allow for querying that info.
 _SHORT_MOVE_THRESHOLD_SECONDS = 300
@@ -128,6 +137,26 @@ _OPPO_TO_HA_REPEAT: dict[RepeatMode, HARepeatMode] = {
 }
 
 _OPPO_SHUFFLE_MODES: frozenset[RepeatMode] = frozenset({RepeatMode.SHUFFLE, RepeatMode.RANDOM})
+
+_QIS_REPLY_TO_SOURCE_NAME: dict[str, str] = {
+    # UDP-20X
+    SRC_RESP_BD_PLAYER: BLU_RAY_PLAYER,
+    SRC_RESP_HDMI_IN: HDMI_IN,
+    SRC_RESP_ARC_HDMI_OUT: ARC_HDMI_OUT,
+    SRC_RESP_OPTICAL_IN: OPTICAL,
+    SRC_RESP_COAXIAL_IN: COAXIAL,
+    SRC_RESP_USB_AUDIO_IN: USB_AUDIO,
+    # BDP-103/105
+    SRC_RESP_HDMI_FRONT: HDMI_FRONT,
+    SRC_RESP_HDMI_BACK: HDMI_BACK,
+    SRC_RESP_ARC_HDMI_OUT_1: ARC_HDMI_OUT_1,
+    SRC_RESP_ARC_HDMI_OUT_2: ARC_HDMI_OUT_2,
+    SRC_RESP_OPTICAL: OPTICAL,
+    SRC_RESP_COAXIAL: COAXIAL,
+    SRC_RESP_USB_AUDIO: USB_AUDIO,
+}
+
+_ACTIVE_PLAYBACK = frozenset({PlaybackStatus.PLAY, PlaybackStatus.PAUSE})
 
 _AUDIO_DISC_TYPES = frozenset({"cdda", "hdcd", "sacd", "dvd-audio"})
 
@@ -433,11 +462,29 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
         # Pending verbose-mode task, kept so unload / a fresh power-on
         # transition can cancel the previous delayed SVM send.
         self._verbose_mode_task: asyncio.Task[None] | None = None
+        # Set right before SVM is sent. Cleared by ``_cancel_verbose_mode_task``.
+        self._verbose_mode_requested = False
         # Every task this entity starts, so removal can cancel them all.
         self._tasks: set[asyncio.Task[None]] = set()
+        self._is_pre_20x = model in PRE_20X_MODELS
+        # Pre-20X only: polls the state until the first status update arrives.
+        self._poll_task: asyncio.Task[None] | None = None
+        # Poll task that ends after its current rebuild or wait, after the first status update.
+        self._poll_finishing_task: asyncio.Task[None] | None = None
+        # Set when the first status update of this session arrives.
+        self._status_seen = False
+        # Set when the player did not answer SVL or SIS in this session.
+        self._svl_ignored = False
+        self._sis_ignored = False
+        # Volume steps: the newest target, and whether a step loop runs.
+        self._volume_target: int | None = None
+        self._volume_stepping = False
+        # Serializes volume step loops and input menu key sequences.
+        self._keys_lock = asyncio.Lock()
 
         # Album artwork - fetched async from MusicBrainz/Cover Art Archive,
-        # only for models that expose track metadata (UDP-20X).
+        # only for models that expose track metadata (UDP-20X, and pre-20X
+        # through HTTP port 436).
         self._artwork: _ArtworkFetcher | None = None
 
         # Input sources per model. BDP-83/93/95 have no input-source control, so
@@ -453,7 +500,7 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
         self._supports_full_metadata = model in _FULL_METADATA_MODELS
         # Pre-20X players expose track title/album/artist via their own
         # HTTP-436 JSON API instead (no equivalent telnet query exists).
-        self._supports_http_metadata = model in PRE_20X_MODELS
+        self._supports_http_metadata = self._is_pre_20x
 
     @property
     @override
@@ -662,19 +709,22 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
         await self._fetch_initial_state()
         if not self._client.connected:
             return
+        self._status_seen = False
+        self._svl_ignored = False
+        self._sis_ignored = False
         # Start the reader / dispatcher so streaming events can be received
         # even before we send the SVM command.
         await self._client.start_streaming(
-            self._handle_streaming_event,
+            self._on_streaming_event,
             on_disconnect=self._handle_disconnect,
         )
         # Availability follows the reader, so write the state after the start attempt.
         self.async_write_ha_state()
         # Verbose mode only makes sense to send while the player is on. If
-        # it's off now, the UPW=on streaming event (or a future TURN_ON) will
-        # trigger the SVM 3 command - provided verbose mode was set on a prior
-        # session, the player retains it across power cycles and will emit
-        # events again.
+        # it's off now, the UPW=on status update, a polled power-on, turn on
+        # or power toggle sends SVM 3. If verbose mode was set in an earlier
+        # session, the player keeps it across power cycles and sends status
+        # updates again.
         #
         # `_fetch_initial_state` swallows errors without resetting the
         # snapshot, so a transient failure can leave `power_state` at any
@@ -692,6 +742,8 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
                 self.async_write_ha_state()
         if not self._client.streaming:
             return
+        if self._is_pre_20x and not self._status_seen:
+            self._start_poll()
         if self._snapshot.power_state == PowerState.ON:
             self._schedule_ensure_verbose_mode()
         else:
@@ -853,6 +905,96 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
         # leaving metadata empty until some other invalidating event.
         self._snapshot = _Snapshot()
         self._reset_progress_cursor()
+        self._stop_poll()
+        self._rebuild_pending = False
+        self._status_seen = False
+        self._svl_ignored = False
+        self._sis_ignored = False
+
+    def _start_poll(self) -> None:
+        """Start polling the state, replacing any running poll."""
+        self._stop_poll()
+        self._poll_task = self._create_task(self._poll_state(), "oppo_udp_poll_state", background=True)
+
+    def _stop_poll(self) -> None:
+        """Cancel the poll tasks at once."""
+        for task in (self._poll_task, self._poll_finishing_task):
+            if task is not None and not task.done():
+                task.cancel()
+        self._poll_task = None
+        self._poll_finishing_task = None
+
+    def _finish_poll(self) -> None:
+        """Let the poll end by itself: after the rebuild that runs now, or after its current wait.
+
+        A pending rebuild still runs.
+        """
+        if self._poll_task is not None:
+            self._poll_finishing_task = self._poll_task
+            self._poll_task = None
+
+    async def _poll_state(self) -> None:
+        """Rebuild the snapshot at a fixed interval.
+
+        Some pre-20X firmware ignores ``SVM`` and sends no status updates.
+        The loop ends when ``_poll_task`` no longer points to it or the reader
+        stops. A rebuild that already runs is finished first.
+        """
+        # Home Assistant starts tasks eagerly, so ``_poll_task`` is set only
+        # after the first await. Check it after the sleep.
+        this_task = asyncio.current_task()
+        while True:
+            await asyncio.sleep(_POLL_INTERVAL)
+            if self._poll_task is not this_task or not self._client.streaming:
+                return
+            if not self._can_run_polled_rebuild():
+                continue
+            await self._run_polled_rebuild()
+            if self._poll_task is not this_task:
+                return
+
+    def _can_run_polled_rebuild(self) -> bool:
+        """Return True when the poll runs and no rebuild, step loop or key sequence runs.
+
+        Commands of a key sequence or a step loop would drop the result.
+        """
+        return (
+            self._poll_task is not None
+            and not self._poll_task.done()
+            and not self._rebuild_in_progress
+            and not self._volume_stepping
+            and not self._keys_lock.locked()
+        )
+
+    async def _read_state_after_power_on(self) -> None:
+        """Read the state once after a power-on when ``_can_run_polled_rebuild()`` allows it.
+
+        A command right after the power-on then sees the player as on. The
+        read runs in its own task, so a cancel of the service call does not
+        stop the rebuild and lose a rebuild that a status update requested.
+        """
+        if self._can_run_polled_rebuild():
+            task = self._create_task(self._run_polled_rebuild(), "oppo_udp_read_after_power_on")
+            await asyncio.shield(task)
+
+    async def _run_polled_rebuild(self) -> None:
+        """Run one polled rebuild. The caller checks that no rebuild runs."""
+        self._rebuild_in_progress = True
+        try:
+            await self._rebuild_snapshot(polled=True)
+        except Exception:
+            _LOGGER.debug("Error in polled rebuild", exc_info=True)
+
+    @callback
+    def _on_streaming_event(self, event: tuple[str, str]) -> None:
+        """Let the poll end on the first status update, then handle the event."""
+        # "unknown" also covers command replies that arrive after their timeout.
+        if not self._status_seen and event[0] != "unknown":
+            self._status_seen = True
+            if self._poll_task is not None:
+                _LOGGER.debug("Status updates received, stop polling")
+                self._finish_poll()
+        self._handle_streaming_event(event)
 
     @callback
     def _handle_streaming_event(self, event: tuple[str, str]) -> None:
@@ -872,11 +1014,8 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
                 self._schedule_ensure_verbose_mode()
                 self._schedule_rebuild_snapshot()
                 return
-            # Power-off transition - drop any in-flight delayed SVM send so it
-            # doesn't fire against a player that's no longer on.
-            self._cancel_verbose_mode_task()
             self._snapshot = _Snapshot(power_state=PowerState.OFF)
-            self._reset_progress_cursor()
+            self._apply_power_off()
 
         elif event_type == "playback":
             prev_status = self._snapshot.playback_status
@@ -945,6 +1084,11 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
 
         self.async_write_ha_state()
 
+    @staticmethod
+    def _is_active_playback(snapshot: _Snapshot) -> bool:
+        """True when the player is on and playing or paused."""
+        return snapshot.power_state == PowerState.ON and snapshot.playback_status in _ACTIVE_PLAYBACK
+
     def _is_uhd_active_playback(self) -> bool:
         """True when a UHD Blu-Ray is actively playing/paused past the title screen.
 
@@ -963,10 +1107,11 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
     def _schedule_ensure_verbose_mode(self) -> None:
         """Schedule the delayed SVM send, replacing any pending one.
 
-        Multiple power-on signals can arrive back-to-back (initial connect,
-        UPW=on streaming event, an explicit ``turn_on``). Cancel any
-        in-flight verbose-mode task before starting a new one so we never
-        end up with two delayed SVM sends racing.
+        Multiple power-on signals can arrive back-to-back (initial
+        connect, UPW=on streaming event, a polled power-on, an explicit
+        ``turn_on`` or power toggle). Cancel any in-flight verbose-mode task before
+        starting a new one so we never end up with two delayed SVM sends
+        racing.
         """
         self._cancel_verbose_mode_task()
         task = self._create_task(self._ensure_verbose_mode(), "oppo_udp_ensure_verbose_mode")
@@ -976,9 +1121,21 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
         task.add_done_callback(self._handle_verbose_mode_task_done)
         self._verbose_mode_task = task
 
-    def _create_task(self, coro: Coroutine[Any, Any, None], name: str) -> asyncio.Task[None]:
-        """Start a task that removal cancels."""
-        task = self.hass.async_create_task(coro, name=f"{name}[{self._client.host}]")
+    def _create_task(
+        self, coro: Coroutine[Any, Any, None], name: str, *, background: bool = False
+    ) -> asyncio.Task[None]:
+        """Start a task that removal cancels.
+
+        Use ``background`` for a task that can run for a long time. Home
+        Assistant does not wait for background tasks, for example at startup,
+        and cancels them when it stops.
+        """
+        full_name = f"{name}[{self._client.host}]"
+        task = (
+            self.hass.async_create_background_task(coro, full_name)
+            if background
+            else self.hass.async_create_task(coro, name=full_name)
+        )
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
         return task
@@ -989,8 +1146,10 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
         The task drains itself via ``_handle_verbose_mode_task_done`` once
         cancellation lands, so callers in sync contexts don't need to await
         it. ``async_will_remove_from_hass`` awaits it with all other entity
-        tasks.
+        tasks. Clears ``_verbose_mode_requested``, so the next power-on
+        sends SVM again.
         """
+        self._verbose_mode_requested = False
         task = self._verbose_mode_task
         if task is not None and not task.done():
             task.cancel()
@@ -1029,8 +1188,10 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
             await asyncio.sleep(_VERBOSE_MODE_POWER_ON_DELAY)
             # Recheck after the wait - if the player went off again during
             # the delay, skip the SVM send.
-            if self._snapshot.power_state == PowerState.ON and not await self._client.set_verbose_mode(3):
-                _LOGGER.debug("Failed to enable verbose mode")
+            if self._snapshot.power_state == PowerState.ON:
+                self._verbose_mode_requested = True
+                if not await self._client.set_verbose_mode(3):
+                    _LOGGER.debug("Failed to enable verbose mode")
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -1159,8 +1320,20 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
         current = self._snapshot.power_state
         return current != new_snapshot.power_state and current in (PowerState.OFF, PowerState.UNKNOWN)
 
-    async def _rebuild_snapshot(self) -> None:
-        """Re-poll all state from the player and swap snapshots atomically."""
+    async def _rebuild_snapshot(self, *, polled: bool = False) -> None:
+        """Re-poll all state from the player and swap snapshots atomically.
+
+        Args:
+            polled: True for a polled rebuild (``_run_polled_rebuild``). The result is then
+                not checked with ``_streaming_event_invalidated_rebuild``. It
+                is dropped when the snapshot was replaced, a status update
+                arrived or a control command was requested while it was built, or
+                when nothing changed or the power state is unknown. After the
+                swap, ``_apply_polled_transition`` runs.
+        """
+        old_snapshot = self._snapshot
+        status_seen = self._status_seen
+        control_count = self._client.control_count
         new_snapshot: _Snapshot | None = None
         try:
             new_snapshot = await self._build_snapshot()
@@ -1177,12 +1350,83 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
             self._schedule_rebuild_snapshot()
             return
 
-        if new_snapshot is not None and not self._streaming_event_invalidated_rebuild(new_snapshot):
-            # Atomic swap - any field the rebuild didn't populate falls back to
-            # its dataclass default, so no stale value can survive.
-            self._snapshot = new_snapshot
-            self.async_write_ha_state()
-            self._schedule_artwork_fetch()
+        if new_snapshot is None:
+            return
+        # QVL reports no level while muted. Keep the last known level.
+        if new_snapshot.is_muted and new_snapshot.volume_level is None:
+            new_snapshot.volume_level = self._snapshot.volume_level
+        if polled:
+            # A power-off command, a power status update or a disconnect
+            # replaces the snapshot. Other status updates and command results
+            # change it in place, so the result would overwrite newer values.
+            if (
+                self._snapshot is not old_snapshot
+                or self._status_seen != status_seen
+                or self._client.control_count != control_count
+                # A failed QPW gives an almost empty snapshot.
+                or new_snapshot.power_state == PowerState.UNKNOWN
+            ):
+                return
+            # Keep the time stamp when the position did not move, so a paused
+            # player does not change the state at each poll.
+            if (
+                new_snapshot.media_position is not None
+                and new_snapshot.media_position == old_snapshot.media_position
+                and old_snapshot.media_position_updated_at is not None
+            ):
+                new_snapshot.media_position_updated_at = old_snapshot.media_position_updated_at
+            if new_snapshot == old_snapshot:
+                return
+        elif self._streaming_event_invalidated_rebuild(new_snapshot):
+            return
+        # Atomic swap - any field the rebuild didn't populate falls back to
+        # its dataclass default, so no stale value can survive. Kept values:
+        # the volume level while muted and, for polls, the time stamp of a
+        # position that did not move.
+        self._snapshot = new_snapshot
+        if polled:
+            self._apply_polled_transition(old_snapshot, new_snapshot)
+        self.async_write_ha_state()
+        self._schedule_artwork_fetch()
+
+    def _apply_power_off(self) -> None:
+        """Run the side effects of a power-off.
+
+        Cancels the delayed SVM send, so it does not go to a player that is
+        off, and resets the progress cursor and the album art.
+        """
+        self._cancel_verbose_mode_task()
+        self._reset_progress_cursor()
+        if self._artwork is not None:
+            self._artwork.reset()
+
+    def _apply_polled_transition(self, old: _Snapshot, new: _Snapshot) -> None:
+        """Run the side effects of the status updates that a polled change replaces.
+
+        All transition side effects of a polled swap are here. Each one names the
+        status update in ``_handle_streaming_event`` that does the same.
+        """
+        if old.power_state != PowerState.ON and new.power_state == PowerState.ON:
+            # "power" on: progress cursor reset and SVM. SVM only once per
+            # power-on, because firmware that ignores it blocks commands for
+            # the reply timeout.
+            self._reset_progress_cursor()
+            if not self._verbose_mode_requested:
+                self._schedule_ensure_verbose_mode()
+        elif old.power_state == PowerState.ON and new.power_state != PowerState.ON:
+            # "power" off.
+            self._apply_power_off()
+        if (
+            new.disc_type != old.disc_type
+            or new.current_source != old.current_source
+            or (self._is_active_playback(old) and not self._is_active_playback(new))
+        ):
+            # "disc_type", "input_source", and "playback" that leaves play or
+            # pause: ``_clear_playback_metadata`` resets the progress cursor
+            # and the album art.
+            self._reset_progress_cursor()
+            if self._artwork is not None:
+                self._artwork.reset()
 
     @staticmethod
     def _streaming_playback_to_enum(status: str) -> PlaybackStatus:
@@ -1208,26 +1452,9 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
         return mapping.get(status, PlaybackStatus.UNKNOWN)
 
     @staticmethod
-    def _map_input_source_response(raw: str) -> str | None:
+    def _map_input_source_response(raw: str) -> str:
         """Map a raw input source response to a friendly name."""
-        source_response_map = {
-            # UDP-20X
-            SRC_RESP_BD_PLAYER: BLU_RAY_PLAYER,
-            SRC_RESP_HDMI_IN: HDMI_IN,
-            SRC_RESP_ARC_HDMI_OUT: ARC_HDMI_OUT,
-            SRC_RESP_OPTICAL_IN: OPTICAL,
-            SRC_RESP_COAXIAL_IN: COAXIAL,
-            SRC_RESP_USB_AUDIO_IN: USB_AUDIO,
-            # BDP-103/105
-            SRC_RESP_HDMI_FRONT: HDMI_FRONT,
-            SRC_RESP_HDMI_BACK: HDMI_BACK,
-            SRC_RESP_ARC_HDMI_OUT_1: ARC_HDMI_OUT_1,
-            SRC_RESP_ARC_HDMI_OUT_2: ARC_HDMI_OUT_2,
-            SRC_RESP_OPTICAL: OPTICAL,
-            SRC_RESP_COAXIAL: COAXIAL,
-            SRC_RESP_USB_AUDIO: USB_AUDIO,
-        }
-        return source_response_map.get(raw, raw)
+        return _QIS_REPLY_TO_SOURCE_NAME.get(raw, raw)
 
     def _parse_time_code_event(self, value: str) -> bool:
         """Parse a streaming time code event: '<title> <chapter> <type> HH:MM:SS'.
@@ -1288,20 +1515,19 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
         """Turn the player on and re-enable verbose streaming updates."""
         if not await self._client.power_on():
             return
+        await self._read_state_after_power_on()
         # PON ACK means the player accepted the power-on, but it needs a
-        # short grace period before it reliably honors SVM 3. Fire and forget
-        # so the service call returns immediately; `_ensure_verbose_mode`
-        # waits internally before sending the command.
+        # short grace period before it reliably honors SVM 3. Fire and forget,
+        # so the service call does not wait for this delay;
+        # `_ensure_verbose_mode` waits before it sends the command.
         self._schedule_ensure_verbose_mode()
 
     @override
     async def async_turn_off(self) -> None:
         """Turn the player off."""
         if await self._client.power_off():
-            # Drop any in-flight delayed SVM send - the player is going off
-            # and the deferred command would otherwise fire against it.
-            self._cancel_verbose_mode_task()
             self._snapshot = _Snapshot(power_state=PowerState.OFF)
+            self._apply_power_off()
             self.async_write_ha_state()
 
     @override
@@ -1333,11 +1559,80 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
 
     @override
     async def async_set_volume_level(self, volume: float) -> None:
-        """Set volume level (0..1)."""
-        vol_int = int(volume * 100)
-        result = await self._client.set_volume(vol_int)
-        if result is not None:
-            self._snapshot.volume_level = result / 100.0
+        """Set volume level (0..1).
+
+        Pre-20X players that do not answer ``SVL`` step with ``VUP``/``VDN``.
+        """
+        vol_int = round(volume * 100)
+        if not self._svl_ignored:
+            reply = await self._client.set_volume(vol_int)
+            if reply.answered:
+                if reply.value is not None:
+                    self._snapshot.volume_level = reply.value / 100.0
+                    self.async_write_ha_state()
+                return
+            if not self._can_mark_set_command_ignored():
+                return
+            _LOGGER.debug("No reply to SVL, use VUP/VDN steps in this session")
+            self._svl_ignored = True
+        await self._step_volume(vol_int)
+
+    def _can_mark_set_command_ignored(self) -> bool:
+        """Return True when a set command without reply means the firmware ignores it.
+
+        Only pre-20X players fall back. A player that is off or not connected
+        also gives no reply, so that case does not count.
+        """
+        return self._is_pre_20x and self._client.streaming and self._snapshot.power_state == PowerState.ON
+
+    async def _step_volume(self, target: int) -> None:
+        """Step the volume with ``VUP``/``VDN`` toward the newest target.
+
+        A call made while a step loop runs only sets a new target and returns
+        before the volume is set. Errors of the running loop go to its own
+        caller, and a cancel of that caller ends the loop. The loop stops at
+        the target, when a step does not move the level toward the target, or
+        when a step moves past the target, unless a new target came in
+        meanwhile.
+
+        Raises:
+            HomeAssistantError: The player is not on or is muted, the level
+                cannot be read, or a step is not accepted.
+        """
+        if self._snapshot.power_state != PowerState.ON:
+            msg = "The player is off or its power state is unknown"
+            raise HomeAssistantError(msg)
+        self._volume_target = target
+        if self._volume_stepping:
+            return
+        self._volume_stepping = True
+        try:
+            async with self._keys_lock:
+                current, muted = await self._client.query_volume()
+                if current is None:
+                    if muted:
+                        self._snapshot.is_muted = True
+                    msg = "Cannot set the volume while muted" if muted else "Cannot read the volume level"
+                    raise HomeAssistantError(msg)
+                self._snapshot.is_muted = False
+                self._snapshot.volume_level = current / 100.0
+                while (goal := self._volume_target) != current:
+                    step_up = goal > current
+                    level = await (self._client.volume_up if step_up else self._client.volume_down)()
+                    if level is None:
+                        msg = "The player did not accept a volume key"
+                        raise HomeAssistantError(msg)
+                    moved = (level > current) if step_up else (level < current)
+                    current = level
+                    self._snapshot.volume_level = current / 100.0
+                    # Stop when the level did not move toward the goal or moved
+                    # past it, unless a new target came in meanwhile.
+                    if goal == self._volume_target and (not moved or (current > goal if step_up else current < goal)):
+                        break
+        finally:
+            self._volume_target = None
+            self._volume_stepping = False
+            self.async_write_ha_state()
 
     @override
     async def async_volume_up(self) -> None:
@@ -1345,6 +1640,7 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
         result = await self._client.volume_up()
         if result is not None:
             self._snapshot.volume_level = result / 100.0
+            self.async_write_ha_state()
 
     @override
     async def async_volume_down(self) -> None:
@@ -1352,6 +1648,7 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
         result = await self._client.volume_down()
         if result is not None:
             self._snapshot.volume_level = result / 100.0
+            self.async_write_ha_state()
 
     @override
     async def async_mute_volume(self, mute: bool) -> None:
@@ -1362,19 +1659,104 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
         result = await self._client.mute_toggle()
         if result is not None:
             self._snapshot.is_muted = result
+            self.async_write_ha_state()
 
     @override
     async def async_select_source(self, source: str) -> None:
-        """Select an input source."""
+        """Select an input source.
+
+        Pre-20X players that do not answer ``SIS`` use the input menu keys.
+        """
         source_id = self._source_map.get(source)
         if source_id is None:
             return
-        raw = await self._client.set_input_source(source_id)
-        if raw is None:
-            return
-        mapped = self._map_input_source_response(raw)
-        if mapped is not None:
-            self._snapshot.current_source = mapped
+        if not self._sis_ignored:
+            reply = await self._client.set_input_source(source_id)
+            if reply.answered:
+                if reply.value is not None:
+                    self._snapshot.current_source = self._map_input_source_response(reply.value)
+                    self.async_write_ha_state()
+                return
+            if not self._can_mark_set_command_ignored():
+                return
+            _LOGGER.debug("No reply to SIS, use the input menu keys in this session")
+            self._sis_ignored = True
+        await self._select_source_with_keys(source_id)
+
+    async def _select_source_with_keys(self, target: int) -> None:
+        """Select an input source with the remote keys of the input menu.
+
+        ``SRC`` opens the menu with the cursor on the current input. The menu
+        order matches the ``QIS`` numbers. A cancel while ``SRC`` waits for
+        its reply, or an error or a cancel after ``SRC`` is accepted and
+        before ``SEL`` is accepted, sends ``RET`` to close the menu. The poll
+        or a status update reports the new source.
+
+        Raises:
+            HomeAssistantError: The player is not on, the current input cannot be
+                read, or a key is not accepted.
+        """
+        if self._snapshot.power_state != PowerState.ON:
+            msg = "The player is off or its power state is unknown"
+            raise HomeAssistantError(msg)
+        async with self._keys_lock:
+            _, raw = await self._client.query_input_source()
+            if raw is None:
+                msg = "Cannot read the current input source"
+                raise HomeAssistantError(msg)
+            number = raw.partition(" ")[0]
+            if not (number.isascii() and number.isdecimal()):
+                msg = f"Cannot read the current input source: {raw!r}"
+                raise HomeAssistantError(msg)
+            current = int(number)
+            if current not in self._source_map.values():
+                msg = f"Unknown current input source: {raw!r}"
+                raise HomeAssistantError(msg)
+            if current == target:
+                return
+            try:
+                accepted = await self._client.input_menu()
+            except asyncio.CancelledError:
+                # INPUT can be sent already, so the menu can be open.
+                await self._close_input_menu()
+                raise
+            if not accepted:
+                msg = "The player did not accept the INPUT key"
+                raise HomeAssistantError(msg)
+            try:
+                await self._navigate_input_menu(current, target)
+            except Exception, asyncio.CancelledError:
+                await self._close_input_menu()
+                raise
+            # Give the player time to switch, so a queued call reads the new input.
+            await asyncio.sleep(_MENU_KEY_INTERVAL)
+
+    async def _close_input_menu(self) -> None:
+        """Press RETURN to close the input menu, also while the calling task is cancelled.
+
+        RETURN runs in its own tracked task, so a second cancel of the caller
+        does not stop it.
+        """
+        task = self._create_task(self._press_return(), "oppo_udp_close_input_menu")
+        await asyncio.shield(task)
+
+    async def _press_return(self) -> None:
+        """Press RETURN. The result does not matter."""
+        with contextlib.suppress(Exception):
+            await self._client.return_back()
+
+    async def _navigate_input_menu(self, current: int, target: int) -> None:
+        """Move the cursor of the open input menu from ``current`` to ``target`` and press ENTER."""
+        key = self._client.navigate_down if target > current else self._client.navigate_up
+        for _ in range(abs(target - current)):
+            await asyncio.sleep(_MENU_KEY_INTERVAL)
+            if not await key():
+                msg = "The player did not accept a navigation key in the input menu"
+                raise HomeAssistantError(msg)
+        await asyncio.sleep(_MENU_KEY_INTERVAL)
+        if not await self._client.select():
+            msg = "The player did not accept the ENTER key in the input menu"
+            raise HomeAssistantError(msg)
 
     async def async_dimmer(self) -> None:
         """Cycle the front-panel dimmer."""
@@ -1416,10 +1798,11 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
         """Toggle power, mirroring turn_on/turn_off bookkeeping."""
         new_state = await self._client.power_toggle()
         if new_state == PowerState.ON:
+            await self._read_state_after_power_on()
             self._schedule_ensure_verbose_mode()
         elif new_state == PowerState.OFF:
-            self._cancel_verbose_mode_task()
             self._snapshot = _Snapshot(power_state=PowerState.OFF)
+            self._apply_power_off()
             self.async_write_ha_state()
 
     @override

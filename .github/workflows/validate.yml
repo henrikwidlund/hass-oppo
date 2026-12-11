@@ -32,8 +32,9 @@ jobs:
           category: integration
 
   lint:
-    name: Ruff
+    name: Lint and test
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -43,6 +44,7 @@ jobs:
           python-version: "3.14"
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
       - run: uv sync --frozen --group dev
-      - run: uv run --frozen --no-build --no-sync ruff check custom_components/
-      - run: uv run --frozen --no-build --no-sync ruff format --check custom_components/
-      - run: uv run --frozen --no-build --no-sync python -m pyright custom_components/
+      - run: uv run --frozen --no-build --no-sync ruff check custom_components/ tests/
+      - run: uv run --frozen --no-build --no-sync ruff format --check custom_components/ tests/
+      - run: uv run --frozen --no-build --no-sync python -m pyright custom_components/ tests/
+      - run: uv run --frozen --no-build --no-sync pytest -q

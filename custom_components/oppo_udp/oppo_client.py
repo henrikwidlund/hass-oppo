@@ -7,7 +7,7 @@ import contextlib
 from enum import StrEnum
 import logging
 import socket
-from typing import override
+from typing import NamedTuple, override
 
 from .streaming_client import ConnectResult, StreamingTcpClient
 
@@ -16,6 +16,23 @@ _LOGGER = logging.getLogger(__name__)
 DEFAULT_PORT = 23
 DEFAULT_TIMEOUT = 3.0
 COMMAND_INTERVAL = 0.1  # 100ms between commands (rate limiting)
+
+
+class SetReply[T](NamedTuple):
+    """Reply to a set command.
+
+    ``answered`` is False when no reply came, when the client cannot
+    connect or when the send failed. Some pre-20X firmware ignores set
+    commands that take a parameter.
+    """
+
+    answered: bool
+    value: T | None
+
+    def __bool__(self) -> bool:
+        """Raise, so a reply is not used as a success flag by mistake."""
+        msg = "Check SetReply.answered and SetReply.value"
+        raise TypeError(msg)
 
 
 class PowerState(StrEnum):
@@ -107,6 +124,50 @@ _SRP_REPLY_TO_REPEAT_MODE: dict[str, RepeatMode] = {
     "RND": RepeatMode.RANDOM,
 }
 
+_QPL_REPLY_TO_STATUS: dict[str, PlaybackStatus] = {
+    "PLAY": PlaybackStatus.PLAY,
+    "PAUSE": PlaybackStatus.PAUSE,
+    "STOP": PlaybackStatus.STOP,
+    "STEP": PlaybackStatus.STEP,
+    "FREV": PlaybackStatus.FAST_REWIND,
+    "FFWD": PlaybackStatus.FAST_FORWARD,
+    "SFWD": PlaybackStatus.SLOW_FORWARD,
+    "SREV": PlaybackStatus.SLOW_REWIND,
+    "SETUP": PlaybackStatus.SETUP,
+    "HOME MENU": PlaybackStatus.HOME_MENU,
+    "MEDIA CENTER": PlaybackStatus.MEDIA_CENTER,
+    "SCREEN SAVER": PlaybackStatus.SCREEN_SAVER,
+    "DISC MENU": PlaybackStatus.DISC_MENU,
+    "NO DISC": PlaybackStatus.NO_DISC,
+    "LOADING": PlaybackStatus.LOADING,
+    "OPEN": PlaybackStatus.OPEN,
+    "CLOSE": PlaybackStatus.CLOSE,
+    "UNKNOW": PlaybackStatus.UNKNOWN,
+    "UNKNOWN": PlaybackStatus.UNKNOWN,
+}
+
+_QDT_REPLY_TO_DISC_TYPE: dict[str, DiscType] = {
+    "BD-MV": DiscType.BLURAY_MOVIE,
+    "DVD-VIDEO": DiscType.DVD_VIDEO,
+    "DVD-AUDIO": DiscType.DVD_AUDIO,
+    "SACD": DiscType.SACD,
+    "CDDA": DiscType.CD_AUDIO,
+    "HDCD": DiscType.HDCD,
+    "DATA-DISC": DiscType.DATA_DISC,
+    "UHBD": DiscType.ULTRA_HD_BLURAY,
+    "NO-DISC": DiscType.NO_DISC,
+    "UNKNOW-DISC": DiscType.UNKNOWN_DISC,
+}
+
+_QIS_REPLY_TO_SOURCE: dict[str, InputSource] = {
+    "0 BD-PLAYER": InputSource.BLURAY_PLAYER,
+    "1 HDMI-IN": InputSource.HDMI_IN,
+    "2 ARC-HDMI-OUT": InputSource.ARC_HDMI_OUT,
+    "3 OPTICAL-IN": InputSource.OPTICAL,
+    "4 COAXIAL-IN": InputSource.COAXIAL,
+    "5 USB-AUDIO-IN": InputSource.USB_AUDIO,
+}
+
 _HDR_RESPONSE_TO_VALUE: dict[str, str] = {
     "HDR": "hdr10",
     "SDR": "sdr",
@@ -174,6 +235,7 @@ class OppoClient(StreamingTcpClient[tuple[str, str]]):
         self._last_command_time: float = 0.0
         self._pending_response: asyncio.Future[str | None] | None = None
         self._pending_command: str | None = None
+        self._control_count = 0
 
     @override
     async def _open_connection(self) -> bool:
@@ -229,8 +291,15 @@ class OppoClient(StreamingTcpClient[tuple[str, str]]):
 
         await super().disconnect()
 
+    @property
+    def control_count(self) -> int:
+        """Return the number of non-query commands requested so far, also ones that failed."""
+        return self._control_count
+
     async def _send_command(self, command: str) -> str | None:
         """Send a command and wait for the response."""
+        if command[0] != "Q":
+            self._control_count += 1
         async with self._lock:
             if await self._connect_locked() is ConnectResult.FAILED:
                 return None
@@ -412,16 +481,19 @@ class OppoClient(StreamingTcpClient[tuple[str, str]]):
                 pass
         return None
 
-    async def set_volume(self, volume: int) -> int | None:
-        """Set volume (0-100)."""
+    async def set_volume(self, volume: int) -> SetReply[int]:
+        """Set volume (0-100). The value is the new level, or None on an error reply or a reply without a number."""
         volume = max(0, min(100, volume))
-        response = self._parse_ok_response(await self._send_command(f"SVL {volume}"))
+        raw = await self._send_command(f"SVL {volume}")
+        if raw is None:
+            return SetReply(answered=False, value=None)
+        response = self._parse_ok_response(raw)
         if response is not None:
             try:
-                return int(response)
+                return SetReply(answered=True, value=int(response))
             except ValueError:
                 pass
-        return None
+        return SetReply(answered=True, value=None)
 
     async def mute_toggle(self) -> bool | None:
         """Toggle mute. Returns True if muted, False if unmuted, None on error."""
@@ -487,9 +559,17 @@ class OppoClient(StreamingTcpClient[tuple[str, str]]):
 
     # --- Input source ---
 
-    async def set_input_source(self, source_id: int) -> str | None:
-        """Set input source by numeric id."""
-        return self._parse_ok_response(await self._send_command(f"SIS {source_id}"))
+    async def set_input_source(self, source_id: int) -> SetReply[str]:
+        """Set input source by numeric id. The value is the raw source reply, or None on an error reply."""
+        raw = await self._send_command(f"SIS {source_id}")
+        if raw is None:
+            return SetReply(answered=False, value=None)
+        return SetReply(answered=True, value=self._parse_ok_response(raw))
+
+    async def input_menu(self) -> bool:
+        """Press the INPUT key, which opens the input source menu (pre-20X)."""
+        response = await self._send_command("SRC")
+        return response is not None and "@OK" in response
 
     # --- Toggles / extras ---
 
@@ -551,28 +631,7 @@ class OppoClient(StreamingTcpClient[tuple[str, str]]):
         response = self._parse_ok_response(await self._send_command("QPL"))
         if response is None:
             return PlaybackStatus.UNKNOWN
-        status_map = {
-            "PLAY": PlaybackStatus.PLAY,
-            "PAUSE": PlaybackStatus.PAUSE,
-            "STOP": PlaybackStatus.STOP,
-            "STEP": PlaybackStatus.STEP,
-            "FREV": PlaybackStatus.FAST_REWIND,
-            "FFWD": PlaybackStatus.FAST_FORWARD,
-            "SFWD": PlaybackStatus.SLOW_FORWARD,
-            "SREV": PlaybackStatus.SLOW_REWIND,
-            "SETUP": PlaybackStatus.SETUP,
-            "HOME MENU": PlaybackStatus.HOME_MENU,
-            "MEDIA CENTER": PlaybackStatus.MEDIA_CENTER,
-            "SCREEN SAVER": PlaybackStatus.SCREEN_SAVER,
-            "DISC MENU": PlaybackStatus.DISC_MENU,
-            "NO DISC": PlaybackStatus.NO_DISC,
-            "LOADING": PlaybackStatus.LOADING,
-            "OPEN": PlaybackStatus.OPEN,
-            "CLOSE": PlaybackStatus.CLOSE,
-            "UNKNOW": PlaybackStatus.UNKNOWN,
-            "UNKNOWN": PlaybackStatus.UNKNOWN,
-        }
-        return status_map.get(response, PlaybackStatus.UNKNOWN)
+        return _QPL_REPLY_TO_STATUS.get(response, PlaybackStatus.UNKNOWN)
 
     async def query_volume(self) -> tuple[int | None, bool]:
         """Query volume. Returns (volume_level, is_muted)."""
@@ -591,34 +650,14 @@ class OppoClient(StreamingTcpClient[tuple[str, str]]):
         response = self._parse_ok_response(await self._send_command("QDT"))
         if response is None:
             return DiscType.UNKNOWN
-        disc_map = {
-            "BD-MV": DiscType.BLURAY_MOVIE,
-            "DVD-VIDEO": DiscType.DVD_VIDEO,
-            "DVD-AUDIO": DiscType.DVD_AUDIO,
-            "SACD": DiscType.SACD,
-            "CDDA": DiscType.CD_AUDIO,
-            "HDCD": DiscType.HDCD,
-            "DATA-DISC": DiscType.DATA_DISC,
-            "UHBD": DiscType.ULTRA_HD_BLURAY,
-            "NO-DISC": DiscType.NO_DISC,
-            "UNKNOW-DISC": DiscType.UNKNOWN_DISC,
-        }
-        return disc_map.get(response, DiscType.UNKNOWN)
+        return _QDT_REPLY_TO_DISC_TYPE.get(response, DiscType.UNKNOWN)
 
     async def query_input_source(self) -> tuple[InputSource, str | None]:
         """Query current input source. Returns (source_enum, raw_response)."""
         response = self._parse_ok_response(await self._send_command("QIS"))
         if response is None:
             return InputSource.UNKNOWN, None
-        source_map = {
-            "0 BD-PLAYER": InputSource.BLURAY_PLAYER,
-            "1 HDMI-IN": InputSource.HDMI_IN,
-            "2 ARC-HDMI-OUT": InputSource.ARC_HDMI_OUT,
-            "3 OPTICAL-IN": InputSource.OPTICAL,
-            "4 COAXIAL-IN": InputSource.COAXIAL,
-            "5 USB-AUDIO-IN": InputSource.USB_AUDIO,
-        }
-        return source_map.get(response, InputSource.UNKNOWN), response
+        return _QIS_REPLY_TO_SOURCE.get(response, InputSource.UNKNOWN), response
 
     async def query_track_elapsed_time(self) -> int | None:
         """Query track/title elapsed time in seconds."""

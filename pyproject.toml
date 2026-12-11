@@ -12,7 +12,9 @@ dependencies = [
 [dependency-groups]
 dev = [
     "ruff==0.17.7",
-    "pyright==1.1.414"
+    "pyright==1.1.414",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
 ]
 
 [tool.ruff]
@@ -67,6 +69,13 @@ ignore = [
     "TRY300",  # try-consider-else
 ]
 
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = [
+    "S101",    # assert is the pytest check
+    "SLF001",  # tests check private state
+    "FBT",     # boolean flags in fakes
+]
+
 [tool.ruff.lint.pydocstyle]
 convention = "pep257"
 
@@ -91,7 +100,7 @@ line-ending = "auto"
 quote-style = "double"
 
 [tool.pyright]
-include = ["custom_components/**"]
+include = ["custom_components/**", "tests/**"]
 exclude = ["**/__pycache__", "build", "dist"]
 extraPaths = ["custom_components"]
 # Standard venv name. Devs with custom venv names must override in their IDE.
@@ -127,4 +136,6 @@ required-environments = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
