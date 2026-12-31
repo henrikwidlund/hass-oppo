@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from datetime import timedelta
+import ipaddress
 import logging
 import socket
 from typing import TYPE_CHECKING, override
@@ -24,6 +25,7 @@ from .const import (
     MODEL_UDP203,
     MODEL_UDP205,
 )
+from .parse_util import parse_ascii_int
 
 if TYPE_CHECKING:
     from datetime import datetime
@@ -36,11 +38,10 @@ DISCOVERY_PORT = 7624
 DISCOVERY_BROADCAST_ADDRESS = "255.255.255.255"
 
 # Legacy "OREMOTE" discovery: active probe + marker-delimited reply, used by
-# every model (pre-UDP-20X and UDP-20X alike). Previously this module also
-# passively listened for the UDP-20X's own NOTIFY multicast broadcast, but
-# that gave no information OREMOTE didn't already have (same host/port) on a
-# much less reliable ~10s cycle, so it was dropped - OREMOTE alone now covers
-# every model.
+# every model (pre-UDP-20X and UDP-20X alike). The UDP-20X also sends its own
+# NOTIFY multicast broadcast about every 10 s; this module does not listen for
+# it, because it holds no information that the OREMOTE reply lacks (same
+# host and port).
 _OREMOTE_LOGIN_MESSAGE = b"NOTIFY OREMOTE LOGIN"
 _OREMOTE_MARKER = "REPORT ADDRESS TO OREMOTE:"
 # The legacy players don't self-announce, so they need to be actively
@@ -71,7 +72,24 @@ def _guess_model_from_oremote_text(message: str) -> str | None:
     return None
 
 
-def _parse_oremote_reply(message: str) -> dict[str, str | int] | None:
+def _is_usable_unicast(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Return True when Home Assistant can connect to the address.
+
+    Rejects the unspecified, loopback, multicast and link-local addresses,
+    reserved ones, which include the broadcast 255.255.255.255, and IPv4
+    0.0.0.0/8 ("this network").
+    """
+    return not (
+        (address.version == 4 and address.packed[0] == 0)
+        or address.is_unspecified
+        or address.is_loopback
+        or address.is_multicast
+        or address.is_link_local
+        or address.is_reserved
+    )
+
+
+def _parse_oremote_reply(message: str, sender_host: str) -> dict[str, str | int] | None:
     """Parse a legacy OREMOTE discovery reply.
 
     Format: "<type>_<name>_REPORT ADDRESS TO OREMOTE:<ip>:<port>\\0" - not a
@@ -80,6 +98,9 @@ def _parse_oremote_reply(message: str) -> dict[str, str | int] | None:
     real UDP-203 was observed replying with a plain space instead of the
     second underscore, and a space after the colon too, so this doesn't
     assume either separator is present.
+
+    The host comes from the reply text. When it is not a usable unicast IP
+    address, ``sender_host`` (the source address of the datagram) is used.
     """
     message = message.rstrip("\x00")
     marker_index = message.find(_OREMOTE_MARKER)
@@ -92,11 +113,19 @@ def _parse_oremote_reply(message: str) -> dict[str, str | int] | None:
     name = name.strip()
 
     tail = message[marker_index + len(_OREMOTE_MARKER) :].lstrip()
-    host, _sep, port_text = tail.partition(":")
-    if not host or not port_text.isdigit():
+    host_text, _sep, port_text = tail.partition(":")
+    port_text = port_text.strip()
+    port = parse_ascii_int(port_text, 65535)
+    if port is None or port == 0:
         return None
+    try:
+        address = ipaddress.ip_address(host_text.strip())
+    except ValueError:
+        host = sender_host
+    else:
+        host = str(address) if _is_usable_unicast(address) else sender_host
 
-    result: dict[str, str | int] = {CONF_HOST: host, CONF_PORT: int(port_text), CONF_NAME: name or host}
+    result: dict[str, str | int] = {CONF_HOST: host, CONF_PORT: port, CONF_NAME: name or host}
     if (model := _guess_model_from_oremote_text(message)) is not None:
         result[CONF_MODEL] = model
     return result
@@ -109,13 +138,13 @@ class _DiscoveryProtocol(asyncio.DatagramProtocol):
         self._hass = hass
 
     @staticmethod
-    def _parse(data: bytes) -> dict[str, str | int] | None:
+    def _parse(data: bytes, sender_host: str) -> dict[str, str | int] | None:
         message = data.decode("ascii", errors="ignore")
-        return _parse_oremote_reply(message)
+        return _parse_oremote_reply(message, sender_host)
 
     @override
     def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
-        parsed = self._parse(data)
+        parsed = self._parse(data, addr[0])
         if parsed is None:
             return
         discovery_flow.async_create_flow(
@@ -140,13 +169,25 @@ def _create_discovery_socket() -> socket.socket:
     Runs in the executor: socket creation is a blocking call on some platforms.
     """
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    if hasattr(socket, "SO_REUSEPORT"):
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-    sock.bind(("", DISCOVERY_PORT))
-    sock.setblocking(False)  # noqa: FBT003 - socket.setblocking only takes a positional bool
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if hasattr(socket, "SO_REUSEPORT"):
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        sock.bind(("", DISCOVERY_PORT))
+        sock.setblocking(False)  # noqa: FBT003 - socket.setblocking only takes a positional bool
+    except BaseException:
+        sock.close()
+        raise
     return sock
+
+
+def _close_job_socket(job: asyncio.Future[socket.socket]) -> None:
+    """Close the socket of a socket job after its caller stopped waiting."""
+    # Reading the error stops asyncio from logging it as never retrieved.
+    if not job.cancelled() and job.exception() is None:
+        with contextlib.suppress(OSError):
+            job.result().close()
 
 
 async def async_start_oppo_discovery(hass: HomeAssistant) -> None:
@@ -156,11 +197,16 @@ async def async_start_oppo_discovery(hass: HomeAssistant) -> None:
     prevent the rest of the integration (including manual setup) from
     working.
     """
+    job = hass.async_add_executor_job(_create_discovery_socket)
     try:
-        sock = await hass.async_add_executor_job(_create_discovery_socket)
+        # The shield keeps a cancel from dropping the socket the job still makes.
+        sock = await asyncio.shield(job)
     except OSError:
         _LOGGER.debug("Unable to bind OPPO discovery socket", exc_info=True)
         return
+    except BaseException:
+        job.add_done_callback(_close_job_socket)
+        raise
 
     loop = asyncio.get_running_loop()
     try:
@@ -170,6 +216,11 @@ async def async_start_oppo_discovery(hass: HomeAssistant) -> None:
         with contextlib.suppress(OSError):
             sock.close()
         return
+    except BaseException:
+        # A cancel must not leak the socket either.
+        with contextlib.suppress(OSError):
+            sock.close()
+        raise
 
     def _stop(_event: object) -> None:
         transport.close()
