@@ -17,7 +17,7 @@ Contributions must also satisfy the other published guidelines defined in this d
 
 Please do:
 
-- **DO** follow our code styling as defined in `.editorconfig`.
+- **DO** follow our code style. The ruff and pyright settings in `pyproject.toml` define it.
 - **DO** give priority to the current style of the project or file you're changing even if it diverges from the general guidelines.
 - **DO** keep the discussions focused. When a new or related topic comes up
 it's often better to create new issue than to side track the discussion.
@@ -49,20 +49,36 @@ We use and recommend the following workflow:
 3. In your fork, create a branch off of main (`git checkout -b mybranch`).
     - Name the branch so that it clearly communicates your intentions, such as githubhandle/bug-description, githubhandle/feat-issue_id or githubhandle/sec-issue_id-description.
     - Branches are useful since they isolate your changes from incoming changes from upstream. They also enable you to create multiple PRs from the same fork.
-4. Make and commit your changes to your branch.
-    - [Building from source code](README.md#Building-from-source-code) explains how to build.
-    - Please follow our [Commit Messages](#commit-messages) guidance.
+4. Make your changes on your branch.
 5. Add new tests corresponding to your change, if applicable.
-6. Build the repository with your changes.
-    - Make sure that the builds are clean.
+6. Run the [development checks](#development-checks).
+    - Make sure that all checks pass.
     - Make sure that the tests are all passing, including your new tests.
-7. Create a pull request (PR) against the `hass-oppo` repository's **main** branch.
+7. Commit your changes.
+    - Please follow our [Commit Messages](#commit-messages) guidance.
+8. Create a pull request (PR) against the `hass-oppo` repository's **main** branch.
     - State in the description what issue or improvement your change is addressing, type of change and linked issues (if applicable).
     - Check if all the Continuous Integration checks are passing.
-8. Wait for feedback or approval of your changes from the owners.
-9. When area owners have signed off, and all checks are green, your PR will be merged.
+9. Wait for feedback or approval of your changes from the owners.
+10. When area owners have signed off, and all checks are green, your PR will be merged.
     - The next official build will automatically include your change.
     - You can delete the branch you used for making the change.
+
+## Development checks
+
+The project uses [uv](https://docs.astral.sh/uv/). Set up the environment once, and again after a dependency change:
+
+```sh
+uv sync --frozen --group dev
+```
+
+Run all checks before each commit, and commit the fixes that `ruff check --fix` makes. CI runs the same checks without `--fix`, plus hassfest and HACS validation:
+
+```sh
+./lint.sh
+```
+
+It runs `ruff check` (with `--fix`), `ruff format --check`, `pyright` and `pytest`. If the format check fails, run `uv run --frozen ruff format custom_components/ tests/` and commit the result.
 
 ## Good first Issues
 
