@@ -20,6 +20,7 @@ from custom_components.oppo_udp.oppo_client import (
     PowerState,
     SetReply,
 )
+from custom_components.oppo_udp.task_util import cancel_and_wait, request_cancel
 import pytest
 
 from homeassistant.exceptions import HomeAssistantError
@@ -260,12 +261,17 @@ async def spin(rounds: int = 50) -> None:
 
 
 async def stop(entity: OppoUDPMediaPlayer) -> None:
-    """Cancel all tasks of the entity."""
+    """Cancel all tasks of the entity and wait until they end.
+
+    ``_stop_poll`` already cancels the poll tasks, so the cancel here must not
+    cancel them a second time.
+    """
     entity._stop_poll()
     tasks = list(entity._tasks)
     for task in tasks:
-        task.cancel()
-    await asyncio.gather(*tasks, return_exceptions=True)
+        request_cancel(task)
+    for task in tasks:
+        await cancel_and_wait(task)
 
 
 async def test_poll_runs_with_eager_tasks() -> None:
@@ -745,7 +751,7 @@ async def test_removal_cancels_finishing_poll() -> None:
 @pytest.mark.parametrize("model", [MODEL_BDP10X, MODEL_UDP203])
 @pytest.mark.parametrize("path", ["event", "turn_off", "power_toggle", "disconnect"])
 async def test_power_off_paths(path: str, model: str) -> None:
-    """Every power-off path clears the SVM flag; all except a disconnect also clear the album art."""
+    """Every power-off path and a disconnect clear the SVM flag and the album art."""
     client = FakeClient()
     entity = make_entity(client, model)
     artwork = FakeArtwork()
@@ -771,8 +777,8 @@ async def test_power_off_paths(path: str, model: str) -> None:
         entity._handle_disconnect()
     assert not entity._verbose_mode_requested
     assert entity._last_progress_title is None
+    assert artwork.resets == 1
     if path != "disconnect":
-        assert artwork.resets == 1
         assert entity._snapshot.power_state == PowerState.OFF
 
 

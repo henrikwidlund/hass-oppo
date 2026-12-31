@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 import logging
 from typing import TYPE_CHECKING, Any, override
 
@@ -67,9 +67,11 @@ from .const import (
     USB_AUDIO,
 )
 from .magnetar_client import MagnetarClient, MagnetarPlayState, MagnetarPushEvent, MagnetarVolumeUpdate
-from .oppo_client import OppoClient, PlaybackStatus, PowerState, RepeatMode
+from .oppo_client import DiscType, OppoClient, PlaybackStatus, PowerState, RepeatMode
 from .oppo_http_client import query_music_play_info
+from .parse_util import parse_ascii_int
 from .streaming_client import ConnectResult
+from .task_util import cancel_and_wait, request_cancel
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -90,10 +92,14 @@ _MENU_KEY_INTERVAL = 0.7
 
 # Threshold to not query movie data if we most likely are in a title screen
 # that doesn't allow for querying that info.
-_SHORT_MOVE_THRESHOLD_SECONDS = 300
+_SHORT_MOVIE_THRESHOLD_SECONDS = 300
+
+# A new position is written only when it differs by more than this from the
+# position that Home Assistant computes from the last written one.
+_POSITION_DRIFT_SECONDS = 2.0
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Coroutine, Mapping
+    from collections.abc import Callable, Coroutine, Mapping, Set as AbstractSet
     from datetime import datetime
 
     from homeassistant.config_entries import ConfigEntry
@@ -113,8 +119,14 @@ class _Snapshot:
     media_title: str | None = None
     media_album: str | None = None
     media_artist: str | None = None
+    # The position and time stamp written to Home Assistant. A time code that
+    # matches the position Home Assistant computes from them does not change
+    # them (see ``_position_is_current``).
     media_position: int | None = None
     media_position_updated_at: datetime | None = None
+    # The last elapsed time that the player reported. The duration is computed
+    # from it. Not part of the entity state, so it does not count in ``==``.
+    elapsed: int | None = field(default=None, compare=False)
     media_duration: int | None = None
     current_source: str | None = None
     disc_type: str | None = None
@@ -126,6 +138,31 @@ class _Snapshot:
     video_resolution: str | None = None
     repeat: HARepeatMode = HARepeatMode.OFF
     shuffle: bool = False
+    # Names of the fields written while a rebuild runs, or None when no
+    # rebuild tracks this snapshot. ``__init__`` does not set it, so the
+    # class default None applies until ``track_writes``.
+    _written: set[str] | None = field(default=None, init=False, repr=False, compare=False)
+
+    @override
+    def __setattr__(self, name: str, value: object) -> None:
+        """Set a field and record its name while writes are tracked."""
+        object.__setattr__(self, name, value)
+        if (written := self._written) is not None:
+            written.add(name)
+
+    def track_writes(self) -> None:
+        """Start to record the names of the fields that are written."""
+        object.__setattr__(self, "_written", set())
+
+    def take_writes(self) -> AbstractSet[str]:
+        """Stop recording and return the names of the fields written since ``track_writes``."""
+        written = self._written
+        object.__setattr__(self, "_written", None)
+        return written if written is not None else frozenset()
+
+
+# Snapshot fields that a rebuild keeps or replaces only together.
+_POSITION_FIELDS = ("media_position", "media_position_updated_at", "elapsed")
 
 
 _OPPO_TO_HA_REPEAT: dict[RepeatMode, HARepeatMode] = {
@@ -160,10 +197,16 @@ _QIS_REPLY_TO_SOURCE_NAME: dict[str, str] = {
 
 _ACTIVE_PLAYBACK = frozenset({PlaybackStatus.PLAY, PlaybackStatus.PAUSE})
 
-_AUDIO_DISC_TYPES = frozenset({"cdda", "hdcd", "sacd", "dvd-audio"})
+# DiscType is a StrEnum, so these sets also match the plain strings that
+# status updates give.
+_AUDIO_DISC_TYPES = frozenset({DiscType.CD_AUDIO, DiscType.HDCD, DiscType.SACD, DiscType.DVD_AUDIO})
+_MOVIE_DISC_TYPES = frozenset({DiscType.BLURAY_MOVIE, DiscType.DVD_VIDEO, DiscType.ULTRA_HD_BLURAY})
+_VIDEO_DISC_TYPES = _MOVIE_DISC_TYPES | {DiscType.DATA_DISC}
+# Disc types with no playback details to query.
+_NO_DETAILS_DISC_TYPES = frozenset({DiscType.UNKNOWN, DiscType.UNKNOWN_DISC, DiscType.DATA_DISC})
 # Disc types that do not say which disc is in the player, for example after
 # a failed QDT.
-_UNKNOWN_DISC_TYPES: frozenset[str | None] = frozenset({None, "unknown", "unknown-disc"})
+_UNKNOWN_DISC_TYPES: frozenset[str | None] = frozenset({None, DiscType.UNKNOWN, DiscType.UNKNOWN_DISC})
 
 # Only the UDP-20X players expose the aspect-ratio, 3D, HDR and track-metadata
 # queries (QAR/Q3D/QHS/QTN/QTA/QTP).
@@ -183,14 +226,53 @@ _MAGNETAR_STATE_TO_PLAYBACK = {
 
 
 def _parse_hhmmss(time_str: str) -> int | None:
-    """Parse HH:MM:SS to seconds."""
+    """Parse HH:MM:SS to seconds.
+
+    Return None unless the hours are 0 to 999 and the minutes and seconds
+    are 0 to 59, each in ASCII digits.
+    """
     parts = time_str.split(":")
     if len(parts) != 3:
         return None
-    try:
-        return int(parts[0]) * 3600 + int(parts[1]) * 60 + int(parts[2])
-    except ValueError:
+    hours = parse_ascii_int(parts[0], 999)
+    minutes = parse_ascii_int(parts[1], 59)
+    seconds = parse_ascii_int(parts[2], 59)
+    if hours is None or minutes is None or seconds is None:
         return None
+    return hours * 3600 + minutes * 60 + seconds
+
+
+def _position_is_current(
+    position: int | None,
+    updated_at: datetime | None,
+    new_position: int,
+    *,
+    playing: bool,
+) -> bool:
+    """Return True when ``new_position`` matches the position Home Assistant shows.
+
+    While playing, Home Assistant moves the written position forward from
+    ``updated_at``. A new position within ``_POSITION_DRIFT_SECONDS`` of that
+    needs no state write.
+    """
+    if position is None or updated_at is None:
+        return False
+    expected = float(position)
+    if playing:
+        expected += (dt_util.utcnow() - updated_at).total_seconds()
+    return abs(new_position - expected) <= _POSITION_DRIFT_SECONDS
+
+
+def _log_failed_command(host: str, name: str, *, warn: bool) -> None:
+    """Log that the player at ``host`` did not accept a command.
+
+    ``warn`` is False when a warning would only repeat a known state: the
+    player is not reachable, or it is off and the command is not a power-on.
+    """
+    if warn:
+        _LOGGER.warning("Player %s did not accept the %s command", host, name)
+    else:
+        _LOGGER.debug("Player %s did not accept the %s command", host, name)
 
 
 class _ReconnectScheduler:
@@ -238,11 +320,9 @@ class _ReconnectScheduler:
         self._cancel_timer()
         task = self._task
         self._task = None
-        if task is not None and not task.done():
-            task.cancel()
-            # ``_handle_done`` logs other errors.
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await task
+        # ``_handle_done`` logs an error of the attempt at error level, and
+        # ``cancel_and_wait`` also logs it at debug level.
+        await cancel_and_wait(task)
 
     def _cancel_timer(self) -> None:
         if self._unsub is not None:
@@ -328,10 +408,12 @@ class _ArtworkFetcher:
         self._task = task
 
     def cancel(self) -> None:
-        """Cancel any pending fetch task."""
-        task = self._task
-        if task is not None and not task.done():
-            task.cancel()
+        """Cancel any pending fetch task without waiting.
+
+        ``close`` waits for the task with ``cancel_and_wait``, which does not
+        cancel it a second time.
+        """
+        request_cancel(self._task)
         self._task = None
 
     def reset(self) -> None:
@@ -351,9 +433,7 @@ class _ArtworkFetcher:
         """Cancel any in-flight fetch, clear the image and wait until the fetch ends."""
         task = self._task
         self.reset()
-        if task is not None and not task.done():
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
+        await cancel_and_wait(task)
 
     def _handle_done(self, task: asyncio.Task[None]) -> None:
         """Drain the fetch task's result to keep the loop quiet."""
@@ -416,7 +496,7 @@ async def async_setup_entry(
 ) -> None:
     """Set up the Oppo/Magnetar media player from a config entry."""
     host = config_entry.data[CONF_HOST]
-    model = config_entry.data.get(CONF_MODEL, "UDP-203")
+    model = config_entry.data.get(CONF_MODEL, MODEL_UDP203)
 
     entity: MediaPlayerEntity
     if model in MAGNETAR_MODELS:
@@ -456,7 +536,7 @@ _ENTITY_SERVICES: tuple[tuple[str, str], ...] = (
 
 
 class OppoUDPMediaPlayer(MediaPlayerEntity):
-    """Representation of an Oppo/Magnetar media player."""
+    """Representation of an Oppo media player."""
 
     _attr_has_entity_name = True
     _attr_media_image_remotely_accessible = True
@@ -471,7 +551,7 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
         model: str,
         entry_id: str,
     ) -> None:
-        """Initialize the Oppo/Magnetar media player."""
+        """Initialize the Oppo media player."""
         self._client = client
         self._name = name
         self._attr_unique_id = f"oppo_udp_{entry_id}"
@@ -480,6 +560,13 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
 
         # All player-derived state lives in a single snapshot object so a
         # rebuild can atomically swap it out without leaving any field stale.
+        # A query result read after an await is written only into the
+        # snapshot it was read for, because a power update or a reset can
+        # replace the snapshot during the await. Command replies go into the
+        # current snapshot: the client sends one command at a time under its
+        # lock, so a reply is at least as new as a rebuild that ran before it.
+        # The QVL read inside a volume command counts as part of the reply of
+        # that command.
         self._snapshot = _Snapshot()
         self._reconnect_scheduler: _ReconnectScheduler | None = None
         self._rebuild_in_progress = False
@@ -644,7 +731,7 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
         """Return the content type."""
         if self._snapshot.disc_type in _AUDIO_DISC_TYPES:
             return MediaType.MUSIC
-        if self._snapshot.disc_type in ("bd-mv", "dvd-video", "uhbd", "data-disc"):
+        if self._snapshot.disc_type in _VIDEO_DISC_TYPES:
             return MediaType.VIDEO
         return None
 
@@ -714,23 +801,41 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
 
     @override
     async def async_will_remove_from_hass(self) -> None:
-        """Run when entity is removed from hass."""
-        if self._reconnect_scheduler is not None:
-            await self._reconnect_scheduler.stop()
-        # Disconnect before cancelling the tasks: no new events arrive, and
-        # commands of running tasks fail at once.
-        await self._client.disconnect()
-        self._verbose_mode_task = None
-        self._rebuild_in_progress = False
-        self._rebuild_pending = False
-        tasks = list(self._tasks)
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        if self._artwork is not None:
-            await self._artwork.close()
-        # The entity object can be added again, so start that from a clean state.
-        self._reset_session_state()
+        """Run when entity is removed from hass.
+
+        If the removal is cancelled while it waits for the reconnect attempt,
+        it still closes the connection, cancels the tasks and drops the session state.
+        """
+        try:
+            if self._reconnect_scheduler is not None:
+                await self._reconnect_scheduler.stop()
+        finally:
+            try:
+                # Disconnect before cancelling the tasks: no new events arrive, and
+                # commands of running tasks fail at once.
+                await self._client.disconnect()
+                self._verbose_mode_task = None
+                self._rebuild_in_progress = False
+                self._rebuild_pending = False
+                tasks = list(self._tasks)
+                for task in tasks:
+                    request_cancel(task)
+                # A cancel of the removal while it waits does not cancel the
+                # tasks again, so their cleanup runs to its end.
+                for task in tasks:
+                    await cancel_and_wait(task)
+                if self._artwork is not None:
+                    await self._artwork.close()
+            finally:
+                # A cancel of the removal can skip the code above. Each task
+                # still gets one cancel request here; a task that already has
+                # one is not cancelled again, and this does not wait. The
+                # reset also cancels the artwork fetch. Done callbacks run
+                # later, so the set does not change in this loop.
+                for task in self._tasks:
+                    request_cancel(task)
+                # The entity object can be added again, so start that from a clean state.
+                self._reset_session_state()
 
     async def _connect_and_stream(self) -> None:
         """Connect and start streaming updates. The scheduler retries if no reader runs at the end."""
@@ -764,14 +869,18 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
         # reconnects). Whenever we cannot confirm ON, re-query once so we
         # don't skip the verbose-mode bootstrap and end up with no streaming
         # events to recover.
-        if self._snapshot.power_state != PowerState.ON:
+        snapshot = self._snapshot
+        if snapshot.power_state != PowerState.ON:
             try:
                 fresh_power = await self._client.query_power_status()
             except Exception:
                 _LOGGER.debug("Power status re-query failed", exc_info=True)
             else:
-                self._snapshot.power_state = fresh_power
-                self.async_write_ha_state()
+                # A power update or a disconnect during the query replaced
+                # the snapshot with a newer power state.
+                if self._snapshot is snapshot:
+                    snapshot.power_state = fresh_power
+                    self.async_write_ha_state()
         if not self._client.streaming:
             return
         if self._is_pre_20x and not self._status_seen:
@@ -834,15 +943,12 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
         # Only poll active playback details (and repeat/HDR) if actually
         # playing/paused with a known disc type - querying repeat or playback
         # sensors at the home menu can return stale or error responses.
-        if snapshot.playback_status in (
-            PlaybackStatus.PLAY,
-            PlaybackStatus.PAUSE,
-        ) and snapshot.disc_type not in ("unknown", "unknown-disc", "data-disc"):
+        if snapshot.playback_status in _ACTIVE_PLAYBACK and snapshot.disc_type not in _NO_DETAILS_DISC_TYPES:
             await self._populate_active_playback(snapshot)
 
     async def _populate_active_playback(self, snapshot: _Snapshot) -> None:
         """Populate fields only available during active playback."""
-        is_movie = snapshot.disc_type in ("bd-mv", "dvd-video", "uhbd")
+        is_movie = snapshot.disc_type in _MOVIE_DISC_TYPES
 
         # Repeat / shuffle are only meaningful with active playback.
         # Oppo reports them in the same query - Shuffle/Random surface
@@ -892,7 +998,7 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
         # querying subtitle/aspect-ratio/3D/HDR info as it could lock up the
         # player if it's not in a state where that info is available.
         short_movie = (
-            is_movie and (duration := snapshot.media_duration) is not None and duration < _SHORT_MOVE_THRESHOLD_SECONDS
+            is_movie and (duration := snapshot.media_duration) is not None and duration < _SHORT_MOVIE_THRESHOLD_SECONDS
         )
 
         if not is_movie:
@@ -912,10 +1018,10 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
 
         snapshot.aspect_ratio = await self._client.query_aspect_ratio()
         # 3D is only meaningful on Blu-Ray movie discs.
-        if snapshot.disc_type == "bd-mv":
+        if snapshot.disc_type == DiscType.BLURAY_MOVIE:
             snapshot.three_d = await self._client.query_three_d_status()
         # HDR is only meaningful on Ultra HD Blu-Ray discs.
-        if snapshot.disc_type == "uhbd":
+        if snapshot.disc_type == DiscType.ULTRA_HD_BLURAY:
             snapshot.hdr_status = await self._client.query_hdr_status()
 
     @callback
@@ -945,6 +1051,8 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
         self._status_seen = False
         self._svl_ignored = False
         self._sis_ignored = False
+        if self._artwork is not None:
+            self._artwork.reset()
 
     def _start_poll(self) -> None:
         """Start polling the state, replacing any running poll."""
@@ -953,9 +1061,8 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
 
     def _stop_poll(self) -> None:
         """Cancel the poll tasks at once."""
-        for task in (self._poll_task, self._poll_finishing_task):
-            if task is not None and not task.done():
-                task.cancel()
+        request_cancel(self._poll_task)
+        request_cancel(self._poll_finishing_task)
         self._poll_task = None
         self._poll_finishing_task = None
 
@@ -1036,6 +1143,10 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
         """Handle a streaming event from the player."""
         event_type = event[0]
 
+        if event_type == "unknown":
+            # A frame that changes no state, for example a late command reply.
+            return
+
         if event_type == "power":
             if event[1] == "on":
                 # Reset every field so any leftover from before the power
@@ -1053,29 +1164,17 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
             self._apply_power_off()
 
         elif event_type == "playback":
-            prev_status = self._snapshot.playback_status
-            self._snapshot.playback_status = self._streaming_playback_to_enum(event[1])
-            # Transition from non-active to active playback - full rebuild
-            was_active = prev_status in (PlaybackStatus.PLAY, PlaybackStatus.PAUSE)
-            is_active = self._snapshot.playback_status in (
-                PlaybackStatus.PLAY,
-                PlaybackStatus.PAUSE,
-            )
-            if is_active and not was_active:
-                # Push play/pause state immediately; rebuild fills in metadata.
-                self.async_write_ha_state()
-                self._schedule_rebuild_snapshot()
+            if self._apply_playback_event(event[1]):
                 return
-            if not is_active:
-                self._clear_playback_metadata()
 
         elif event_type == "volume":
             if event[1] == "mute":
                 self._snapshot.is_muted = True
             else:
                 self._snapshot.is_muted = False
-                with contextlib.suppress(ValueError):
-                    self._snapshot.volume_level = int(event[1]) / 100.0
+                # A value outside 0 to 100 keeps the last level.
+                if (level := parse_ascii_int(event[1], 100)) is not None:
+                    self._snapshot.volume_level = level / 100.0
 
         elif event_type == "disc_type":
             self._snapshot.disc_type = event[1]
@@ -1119,6 +1218,32 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
 
         self.async_write_ha_state()
 
+    def _apply_playback_event(self, value: str) -> bool:
+        """Apply a "playback" status update.
+
+        Returns True when the state is already written and a rebuild is
+        scheduled, so the caller must not write it again.
+        """
+        prev_status = self._snapshot.playback_status
+        self._snapshot.playback_status = self._streaming_playback_to_enum(value)
+        # Transition from non-active to active playback - full rebuild
+        was_active = prev_status in _ACTIVE_PLAYBACK
+        is_active = self._snapshot.playback_status in _ACTIVE_PLAYBACK
+        if is_active and not was_active:
+            # Push play/pause state immediately; rebuild fills in metadata.
+            self.async_write_ha_state()
+            self._schedule_rebuild_snapshot()
+            return True
+        if not is_active:
+            self._clear_playback_metadata()
+        elif prev_status != self._snapshot.playback_status:
+            # Play <-> pause: Home Assistant moves the position only while
+            # playing, so write the last reported position with a new time stamp.
+            snapshot = self._snapshot
+            if snapshot.elapsed is not None:
+                self._set_media_position(snapshot, snapshot.elapsed)
+        return False
+
     @staticmethod
     def _is_active_playback(snapshot: _Snapshot) -> bool:
         """True when the player is on and playing or paused."""
@@ -1133,10 +1258,10 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
         """
         duration = self._snapshot.media_duration
         return (
-            self._snapshot.disc_type == "uhbd"
-            and self._snapshot.playback_status in (PlaybackStatus.PLAY, PlaybackStatus.PAUSE)
+            self._snapshot.disc_type == DiscType.ULTRA_HD_BLURAY
+            and self._snapshot.playback_status in _ACTIVE_PLAYBACK
             and duration is not None
-            and duration >= _SHORT_MOVE_THRESHOLD_SECONDS
+            and duration >= _SHORT_MOVIE_THRESHOLD_SECONDS
         )
 
     def _schedule_ensure_verbose_mode(self) -> None:
@@ -1185,9 +1310,7 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
         sends SVM again.
         """
         self._verbose_mode_requested = False
-        task = self._verbose_mode_task
-        if task is not None and not task.done():
-            task.cancel()
+        request_cancel(self._verbose_mode_task)
         self._verbose_mode_task = None
 
     def _handle_verbose_mode_task_done(self, task: asyncio.Task[None]) -> None:
@@ -1241,12 +1364,22 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
             _LOGGER.debug("Error enabling verbose mode", exc_info=True)
 
     async def _refresh_hdr(self) -> None:
-        """Query HDR status and update the snapshot in place."""
+        """Query HDR status and update the snapshot in place.
+
+        The caller starts it only while a UHD disc plays. The reply is dropped
+        when, while the query ran, the snapshot was replaced or a UHD disc no
+        longer plays (for example after a disc change or a stop), because the
+        reply can then describe an older state.
+        """
+        snapshot = self._snapshot
         try:
-            self._snapshot.hdr_status = await self._client.query_hdr_status()
+            hdr_status = await self._client.query_hdr_status()
         except Exception:
             _LOGGER.debug("Error refreshing HDR status", exc_info=True)
             return
+        if self._snapshot is not snapshot or not self._is_uhd_active_playback():
+            return
+        snapshot.hdr_status = hdr_status
         self.async_write_ha_state()
 
     def _handle_invalidating_change(self) -> None:
@@ -1287,9 +1420,9 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
         # Title is the content-change key; the chapter only matters on audio
         # discs (where it is the track number - the title stays 001). Parse them
         # independently so a malformed chapter can't suppress title-change
-        # detection. Both are digit strings per the protocol.
-        title = int(parts[0]) if parts[0].isdigit() else None
-        chapter = int(parts[1]) if parts[1].isdigit() else None
+        # detection. Both are 3-digit strings per the protocol; values up to 9999 are allowed.
+        title = parse_ascii_int(parts[0], 9999)
+        chapter = parse_ascii_int(parts[1], 9999)
         if title is not None:
             # Video chapters increment routinely and their metadata has its own
             # events, so only a title change (or an audio track change) rebuilds.
@@ -1301,13 +1434,14 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
                     self._last_progress_chapter = chapter
                 # Apply the current sample immediately to avoid a visible
                 # position freeze/jump while waiting for the rebuild.
-                self._parse_time_code_event(value)
+                self._parse_time_code_event(value, force=True)
                 self.async_write_ha_state()
                 self._schedule_rebuild_snapshot()
                 return
 
         # No content change - apply the frame, writing state only if the
-        # position or duration moved.
+        # position moved away from the one Home Assistant computes, or the
+        # duration changed.
         if self._parse_time_code_event(value):
             self.async_write_ha_state()
 
@@ -1324,6 +1458,7 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
         """
         self._snapshot.media_position = None
         self._snapshot.media_position_updated_at = None
+        self._snapshot.elapsed = None
         self._snapshot.media_duration = None
         self._snapshot.media_title = None
         self._snapshot.media_album = None
@@ -1352,13 +1487,15 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
         self._snapshot.video_resolution = None
 
     def _streaming_event_invalidated_rebuild(self, new_snapshot: _Snapshot) -> bool:
-        """Return True if a streaming event made the rebuild result stale.
+        """Return True when the current power state makes the rebuild result stale.
 
-        Streaming events mutate ``self._snapshot`` in place while the async
-        rebuild is in flight. If the rebuild was building a powered-on
-        snapshot but the player flipped to OFF (or the connection dropped
-        and ``_handle_disconnect`` reset everything) we must not overwrite
-        that more recent state with the stale rebuild.
+        That is the case when the power state of ``self._snapshot`` differs
+        from the one of ``new_snapshot`` and is OFF or UNKNOWN. The caller
+        checks it after the snapshot identity, so it covers a power state
+        written in place while the rebuild ran, for example by the QPW
+        re-query in ``_connect_and_stream``. A power-off status update and
+        the reset of ``_handle_disconnect`` replace the snapshot, so the
+        identity check catches them.
         """
         current = self._snapshot.power_state
         return current != new_snapshot.power_state and current in (PowerState.OFF, PowerState.UNKNOWN)
@@ -1375,15 +1512,23 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
                 swap, ``_apply_polled_transition`` runs.
         """
         old_snapshot = self._snapshot
+        # Record the fields that status updates or command results write in
+        # place while the rebuild runs. A polled rebuild drops its result
+        # after a status update or a control command instead.
+        if not polled:
+            old_snapshot.track_writes()
         status_seen = self._status_seen
         control_count = self._client.control_count
         new_snapshot: _Snapshot | None = None
+        written: AbstractSet[str] = frozenset()
         try:
             new_snapshot = await self._build_snapshot()
         except Exception:
             _LOGGER.debug("Error rebuilding snapshot", exc_info=True)
         finally:
             self._rebuild_in_progress = False
+            if not polled:
+                written = old_snapshot.take_writes()
 
         # If an invalidating streaming event arrived during the rebuild, the
         # result we just built is already stale - skip the swap entirely and
@@ -1410,22 +1555,43 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
                 or new_snapshot.power_state == PowerState.UNKNOWN
             ):
                 return
-            # Keep the time stamp when the position did not move, so a paused
-            # player does not change the state at each poll.
+            # Keep the written position and its time stamp when the new
+            # position matches the one Home Assistant computes, so a playing
+            # or paused player does not change the state at each poll.
             if (
                 new_snapshot.media_position is not None
-                and new_snapshot.media_position == old_snapshot.media_position
-                and old_snapshot.media_position_updated_at is not None
+                and new_snapshot.playback_status == old_snapshot.playback_status
+                and _position_is_current(
+                    old_snapshot.media_position,
+                    old_snapshot.media_position_updated_at,
+                    new_snapshot.media_position,
+                    playing=PLAYBACK_TO_STATE.get(new_snapshot.playback_status) == MediaPlayerState.PLAYING,
+                )
             ):
+                new_snapshot.media_position = old_snapshot.media_position
                 new_snapshot.media_position_updated_at = old_snapshot.media_position_updated_at
             if new_snapshot == old_snapshot:
                 return
-        elif self._streaming_event_invalidated_rebuild(new_snapshot):
+        elif self._snapshot is not old_snapshot or self._streaming_event_invalidated_rebuild(new_snapshot):
+            # A power update, a power-off command, a disconnect or the read
+            # after a reconnect replaced the snapshot, so the result is older.
             return
+        elif written:
+            # The rebuild may have queried these values before the writes, so
+            # the written values win, also when a field went back to the value
+            # it had at the start.
+            for name in written:
+                setattr(new_snapshot, name, getattr(old_snapshot, name))
+            # The position, its time stamp and the elapsed time belong
+            # together: when one of them was written, keep all three.
+            if not written.isdisjoint(_POSITION_FIELDS):
+                for name in _POSITION_FIELDS:
+                    setattr(new_snapshot, name, getattr(old_snapshot, name))
         # Atomic swap - any field the rebuild didn't populate falls back to
         # its dataclass default, so no stale value can survive. Kept values:
-        # the volume level while muted and, for polls, the time stamp of a
-        # position that did not move.
+        # the volume level while muted, for polls the written position that
+        # did not move away, and otherwise the fields written in place while
+        # the rebuild ran.
         self._snapshot = new_snapshot
         if polled:
             self._apply_polled_transition(old_snapshot, new_snapshot)
@@ -1499,34 +1665,43 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
         """Map a raw input source response to a friendly name."""
         return _QIS_REPLY_TO_SOURCE_NAME.get(raw, raw)
 
-    def _parse_time_code_event(self, value: str) -> bool:
+    def _parse_time_code_event(self, value: str, *, force: bool = False) -> bool:
         """Parse a streaming time code event: '<title> <chapter> <type> HH:MM:SS'.
 
-        Returns True only if the media position or duration changed, so the
-        caller can skip a redundant state write for an unchanged value.
+        Returns True only if the written position or the duration changed, so
+        the caller can skip a state write. An elapsed time that matches the
+        position Home Assistant computes keeps the written position and its
+        time stamp, unless ``force`` is set.
         """
         parts = value.split()
         if len(parts) < 4:
             return False
         time_type = parts[2]
-        seconds = self._parse_time_str(parts[3])
+        seconds = _parse_hhmmss(parts[3])
         if seconds is None:
             return False
 
         snapshot = self._snapshot
         # Elapsed time (E total / T title / C chapter-track) -> media position.
         if time_type in ("E", "T", "C"):
-            if snapshot.media_position == seconds:
+            snapshot.elapsed = seconds
+            if not force and _position_is_current(
+                snapshot.media_position,
+                snapshot.media_position_updated_at,
+                seconds,
+                playing=self.state == MediaPlayerState.PLAYING,
+            ):
                 return False
             self._set_media_position(snapshot, seconds)
             return True
         # Remaining time -> total duration (elapsed + remaining). Title/chapter
         # remaining (X/K) is only a valid duration once the elapsed position is
         # known; total remaining (R) also stands alone as a fallback before then.
+        elapsed = snapshot.elapsed
         if time_type == "R":
-            duration = snapshot.media_position + seconds if snapshot.media_position is not None else seconds
-        elif time_type in ("X", "K") and snapshot.media_position is not None:
-            duration = snapshot.media_position + seconds
+            duration = elapsed + seconds if elapsed is not None else seconds
+        elif time_type in ("X", "K") and elapsed is not None:
+            duration = elapsed + seconds
         else:
             return False
         if snapshot.media_duration == duration:
@@ -1537,19 +1712,9 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
     @staticmethod
     def _set_media_position(snapshot: _Snapshot, seconds: int) -> None:
         """Update position and timestamp together for HA progress interpolation."""
+        snapshot.elapsed = seconds
         snapshot.media_position = seconds
         snapshot.media_position_updated_at = dt_util.utcnow()
-
-    @staticmethod
-    def _parse_time_str(time_str: str) -> int | None:
-        """Parse HH:MM:SS to seconds."""
-        parts = time_str.split(":")
-        if len(parts) != 3:
-            return None
-        try:
-            return int(parts[0]) * 3600 + int(parts[1]) * 60 + int(parts[2])
-        except ValueError:
-            return None
 
     # --- Commands ---
 
@@ -1557,6 +1722,8 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
     async def async_turn_on(self) -> None:
         """Turn the player on and re-enable verbose streaming updates."""
         if not await self._client.power_on():
+            # Off is the normal state before a power-on, so it still warns.
+            _log_failed_command(self._client.host, "turn_on", warn=self.available)
             return
         await self._read_state_after_power_on()
         # PON ACK means the player accepted the power-on, but it needs a
@@ -1568,37 +1735,39 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
     @override
     async def async_turn_off(self) -> None:
         """Turn the player off."""
-        if await self._client.power_off():
-            self._snapshot = _Snapshot(power_state=PowerState.OFF)
-            self._apply_power_off()
-            self.async_write_ha_state()
+        if not await self._client.power_off():
+            self._check_command("turn_off", accepted=False)
+            return
+        self._snapshot = _Snapshot(power_state=PowerState.OFF)
+        self._apply_power_off()
+        self.async_write_ha_state()
 
     @override
     async def async_media_play(self) -> None:
         """Send play command."""
         if self._snapshot.playback_status != PlaybackStatus.PLAY:
-            await self._client.play_pause_toggle(playing=False)
+            self._check_command("media_play", accepted=await self._client.play_pause_toggle(playing=False))
 
     @override
     async def async_media_pause(self) -> None:
         """Send pause command."""
         if self._snapshot.playback_status == PlaybackStatus.PLAY:
-            await self._client.play_pause_toggle(playing=True)
+            self._check_command("media_pause", accepted=await self._client.play_pause_toggle(playing=True))
 
     @override
     async def async_media_stop(self) -> None:
         """Send stop command."""
-        await self._client.stop()
+        self._check_command("media_stop", accepted=await self._client.stop())
 
     @override
     async def async_media_next_track(self) -> None:
         """Send next track command."""
-        await self._client.next_track()
+        self._check_command("media_next_track", accepted=await self._client.next_track())
 
     @override
     async def async_media_previous_track(self) -> None:
         """Send previous track command."""
-        await self._client.previous_track()
+        self._check_command("media_previous_track", accepted=await self._client.previous_track())
 
     @override
     async def async_set_volume_level(self, volume: float) -> None:
@@ -1610,15 +1779,33 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
         if not self._svl_ignored:
             reply = await self._client.set_volume(vol_int)
             if reply.answered:
+                # An error reply has no value.
+                self._check_command("volume_set", accepted=reply.value is not None)
                 if reply.value is not None:
                     self._snapshot.volume_level = reply.value / 100.0
                     self.async_write_ha_state()
                 return
             if not self._can_mark_set_command_ignored():
+                self._check_command("volume_set", accepted=False)
                 return
             _LOGGER.debug("No reply to SVL, use VUP/VDN steps in this session")
             self._svl_ignored = True
         await self._step_volume(vol_int)
+
+    def _check_command(self, name: str, *, accepted: bool) -> None:
+        """Log the command ``name`` when the player did not accept it.
+
+        ``name`` is the name of the Home Assistant service, for example
+        ``media_play``.
+
+        Each caller derives ``accepted`` from the reply shape of its client
+        method. The service call does not fail. The log is a warning only
+        while the entity is available and the player is not known to be off.
+        """
+        if not accepted:
+            _log_failed_command(
+                self._client.host, name, warn=self.available and self._snapshot.power_state != PowerState.OFF
+            )
 
     def _can_mark_set_command_ignored(self) -> bool:
         """Return True when a set command without reply means the firmware ignores it.
@@ -1680,18 +1867,25 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
     @override
     async def async_volume_up(self) -> None:
         """Turn volume up."""
-        result = await self._client.volume_up()
-        if result is not None:
-            self._snapshot.volume_level = result / 100.0
-            self.async_write_ha_state()
+        self._apply_volume_key("volume_up", await self._client.volume_up())
 
     @override
     async def async_volume_down(self) -> None:
         """Turn volume down."""
-        result = await self._client.volume_down()
-        if result is not None:
-            self._snapshot.volume_level = result / 100.0
-            self.async_write_ha_state()
+        self._apply_volume_key("volume_down", await self._client.volume_down())
+
+    def _apply_volume_key(self, name: str, level: int | None) -> None:
+        """Write the level that a VUP or VDN reply gives, or log the failed key.
+
+        While muted, the reply may have no level, so no failure is logged
+        then.
+        """
+        if level is None:
+            if not self._snapshot.is_muted:
+                self._check_command(name, accepted=False)
+            return
+        self._snapshot.volume_level = level / 100.0
+        self.async_write_ha_state()
 
     @override
     async def async_mute_volume(self, mute: bool) -> None:
@@ -1699,7 +1893,9 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
         # Only toggle if the desired state differs from current
         if mute == self._snapshot.is_muted:
             return
+        # False is a good UNMUTE reply; only None means failure.
         result = await self._client.mute_toggle()
+        self._check_command("volume_mute", accepted=result is not None)
         if result is not None:
             self._snapshot.is_muted = result
             self.async_write_ha_state()
@@ -1712,15 +1908,19 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
         """
         source_id = self._source_map.get(source)
         if source_id is None:
+            _LOGGER.warning("Player %s has no input source %r for this model", self._client.host, source)
             return
         if not self._sis_ignored:
             reply = await self._client.set_input_source(source_id)
             if reply.answered:
-                if reply.value is not None:
+                # An error reply has no value, and a bare "@OK" names no source.
+                self._check_command("select_source", accepted=bool(reply.value))
+                if reply.value:
                     self._snapshot.current_source = self._map_input_source_response(reply.value)
                     self.async_write_ha_state()
                 return
             if not self._can_mark_set_command_ignored():
+                self._check_command("select_source", accepted=False)
                 return
             _LOGGER.debug("No reply to SIS, use the input menu keys in this session")
             self._sis_ignored = True
@@ -1747,11 +1947,10 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
             if raw is None:
                 msg = "Cannot read the current input source"
                 raise HomeAssistantError(msg)
-            number = raw.partition(" ")[0]
-            if not (number.isascii() and number.isdecimal()):
+            current = parse_ascii_int(raw.partition(" ")[0], 99)
+            if current is None:
                 msg = f"Cannot read the current input source: {raw!r}"
                 raise HomeAssistantError(msg)
-            current = int(number)
             if current not in self._source_map.values():
                 msg = f"Unknown current input source: {raw!r}"
                 raise HomeAssistantError(msg)
@@ -1803,42 +2002,43 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
 
     async def async_dimmer(self) -> None:
         """Cycle the front-panel dimmer."""
-        await self._client.dimmer()
+        self._check_command("dimmer", accepted=(await self._client.dimmer()) is not None)
 
     async def async_pure_audio_toggle(self) -> None:
         """Toggle Pure Audio mode."""
-        await self._client.pure_audio_toggle()
+        self._check_command("pure_audio_toggle", accepted=(await self._client.pure_audio_toggle()) is not None)
 
     async def async_info_toggle(self) -> None:
         """Show/hide on-screen display."""
-        await self._client.info_toggle()
+        self._check_command("info_toggle", accepted=await self._client.info_toggle())
 
     async def async_audio_language_toggle(self) -> None:
         """Cycle audio language/channel."""
-        await self._client.audio_language_toggle()
+        self._check_command("audio_language_toggle", accepted=await self._client.audio_language_toggle())
 
     async def async_subtitle_toggle(self) -> None:
         """Cycle subtitle language."""
-        await self._client.subtitle_toggle()
+        self._check_command("subtitle_toggle", accepted=await self._client.subtitle_toggle())
 
     async def async_zoom(self) -> None:
         """Cycle zoom / aspect-ratio mode."""
-        await self._client.zoom()
+        self._check_command("zoom", accepted=(await self._client.zoom()) is not None)
 
     async def async_eject(self) -> None:
         """Toggle the disc tray open/closed."""
-        await self._client.eject_toggle()
+        self._check_command("eject", accepted=(await self._client.eject_toggle()) is not None)
 
     async def async_fast_forward(self) -> None:
         """Fast forward (cycles through the player's FF speeds)."""
-        await self._client.fast_forward()
+        self._check_command("fast_forward", accepted=await self._client.fast_forward())
 
     async def async_fast_reverse(self) -> None:
         """Fast reverse (cycles through the player's rewind speeds)."""
-        await self._client.fast_reverse()
+        self._check_command("fast_reverse", accepted=await self._client.fast_reverse())
 
     async def async_power_toggle(self) -> None:
         """Toggle power, mirroring turn_on/turn_off bookkeeping."""
+        was_off = self._snapshot.power_state == PowerState.OFF
         new_state = await self._client.power_toggle()
         if new_state == PowerState.ON:
             await self._read_state_after_power_on()
@@ -1847,6 +2047,11 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
             self._snapshot = _Snapshot(power_state=PowerState.OFF)
             self._apply_power_off()
             self.async_write_ha_state()
+        elif was_off:
+            # A toggle from off is a power-on, so it warns like turn_on.
+            _log_failed_command(self._client.host, "power_toggle", warn=self.available)
+        else:
+            self._check_command("power_toggle", accepted=False)
 
     @override
     async def async_set_repeat(self, repeat: HARepeatMode) -> None:
@@ -1859,7 +2064,7 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
             # HARepeatMode.ONE - Oppo distinguishes chapter (video) from title/track (audio).
             oppo_mode = RepeatMode.TITLE if self._snapshot.disc_type in _AUDIO_DISC_TYPES else RepeatMode.CHAPTER
         new_mode = await self._client.set_repeat_mode(oppo_mode)
-        self._apply_repeat_mode_response(new_mode)
+        self._apply_repeat_mode_response("repeat_set", new_mode)
 
     @override
     async def async_set_shuffle(self, shuffle: bool) -> None:
@@ -1870,12 +2075,17 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
         # shuffle clears the current repeat mode and vice versa.
         target = RepeatMode.SHUFFLE if shuffle else RepeatMode.OFF
         new_mode = await self._client.set_repeat_mode(target)
-        self._apply_repeat_mode_response(new_mode)
+        self._apply_repeat_mode_response("shuffle_set", new_mode)
 
-    def _apply_repeat_mode_response(self, new_mode: RepeatMode) -> None:
-        """Update repeat/shuffle from a SRP response and push state."""
+    def _apply_repeat_mode_response(self, name: str, new_mode: RepeatMode) -> None:
+        """Update repeat/shuffle from a SRP response and push state.
+
+        An error reply or no reply gives ``RepeatMode.UNKNOWN``, which logs
+        the failed command ``name``.
+        """
         mapped = _OPPO_TO_HA_REPEAT.get(new_mode)
         if mapped is None:
+            self._check_command(name, accepted=False)
             return
         self._snapshot.repeat = mapped
         self._snapshot.shuffle = new_mode in _OPPO_SHUFFLE_MODES
@@ -1893,7 +2103,8 @@ class MagnetarMediaPlayer(MediaPlayerEntity, RestoreEntity):  # pyright: ignore[
     Power/playback/mute/volume are tracked optimistically as a fallback for
     when the push connection is down (e.g. right after HA restarts, before
     the socket reconnects) - ``assumed_state`` reflects which is currently in
-    effect, and the last assumed state is restored across restarts.
+    effect. The last mute state and volume level are restored across
+    restarts; the power state is not, because the first connect sets it.
     """
 
     _attr_has_entity_name = True
@@ -1948,9 +2159,10 @@ class MagnetarMediaPlayer(MediaPlayerEntity, RestoreEntity):  # pyright: ignore[
     def supported_features(self) -> MediaPlayerEntityFeature:  # pyright: ignore [reportIncompatibleVariableOverride]
         """Return the supported features.
 
-        Volume is step-only and mute is a blind toggle - the protocol has no
-        set-volume command and no way to read the current level. Source
-        selection and repeat/shuffle are likewise unavailable.
+        Volume is step-only and mute is a toggle - the client has no
+        set-volume command, no discrete mute command and no query for the
+        level or the mute state. Both are known only from push updates.
+        Source selection and repeat/shuffle are likewise unavailable.
         """
         return (
             MediaPlayerEntityFeature.TURN_ON
@@ -2066,20 +2278,20 @@ class MagnetarMediaPlayer(MediaPlayerEntity, RestoreEntity):  # pyright: ignore[
         attrs: dict[str, str] = {"media_type": play_state.media_type}
         if play_state.repeat_mode:
             attrs["repeat_mode"] = play_state.repeat_mode
-        for field in ("hdr", "four_k", "color_space", "deep_color", "frame_rate", "channel", "frequency"):
-            value = getattr(play_state, field)
+        for name in ("hdr", "four_k", "color_space", "deep_color", "frame_rate", "channel", "frequency"):
+            value = getattr(play_state, name)
             if value:
-                attrs[field] = value
+                attrs[name] = value
         return attrs
 
     @override
     async def async_added_to_hass(self) -> None:
         """Run when entity is added to hass.
 
-        Restore the last assumed state we wrote before this restart (used as
-        a fallback until the push channel confirms real state), then connect
-        and start the push channel - retried automatically if it fails now
-        (e.g. the player is off at HA startup).
+        Restore the last mute state and volume level (used as a fallback
+        until the push channel reports them), then connect and start the
+        push channel - retried automatically if it fails now (e.g. the
+        player is off at HA startup).
         """
         await super().async_added_to_hass()
         # Home Assistant can add the same entity again after removing it.
@@ -2100,25 +2312,17 @@ class MagnetarMediaPlayer(MediaPlayerEntity, RestoreEntity):  # pyright: ignore[
         self._reconnect_scheduler.run_now()
 
     def _restore_state(self, last_state: State) -> None:
-        """Restore optimistic state from the previous run."""
-        if last_state.state == MediaPlayerState.OFF:
-            self._power_state = PowerState.OFF
-        elif last_state.state in (
-            MediaPlayerState.PLAYING,
-            MediaPlayerState.PAUSED,
-            MediaPlayerState.IDLE,
-            MediaPlayerState.ON,
-        ):
-            self._power_state = PowerState.ON
-            self._playback_status = {
-                MediaPlayerState.PLAYING: PlaybackStatus.PLAY,
-                MediaPlayerState.PAUSED: PlaybackStatus.PAUSE,
-            }.get(last_state.state, PlaybackStatus.STOP)
+        """Restore the mute state and the volume level from the previous run.
+
+        The power and playback state are not restored: the first connect
+        attempt sets the power state a few seconds after startup.
+        """
         muted = last_state.attributes.get(ATTR_MEDIA_VOLUME_MUTED)
         if isinstance(muted, bool):
             self._is_muted = muted
         volume = last_state.attributes.get(ATTR_MEDIA_VOLUME_LEVEL)
-        if isinstance(volume, (int, float)):
+        # Home Assistant levels are 0 to 1. NaN fails the range check.
+        if isinstance(volume, (int, float)) and not isinstance(volume, bool) and 0 <= volume <= 1:
             self._volume_level = float(volume)
 
     async def _connect_and_stream(self) -> None:
@@ -2174,15 +2378,22 @@ class MagnetarMediaPlayer(MediaPlayerEntity, RestoreEntity):  # pyright: ignore[
 
     @callback
     def _handle_push_event(self, event: MagnetarPushEvent) -> None:
-        """Handle a push event from the player (see MagnetarClient)."""
+        """Handle a push event from the player (see MagnetarClient).
+
+        Writes the state only when it changed. A position that matches the
+        one Home Assistant computes is not a change.
+        """
+        changed = not self._push_active
         self._push_active = True
         if isinstance(event, MagnetarPlayState):
-            self._apply_play_state(event)
+            changed |= self._apply_play_state(event)
         elif isinstance(event, MagnetarVolumeUpdate):
-            self._apply_volume_update(event)
+            changed |= self._apply_volume_update(event)
         else:
             self._apply_power_off()
-        self.async_write_ha_state()
+            changed = True
+        if changed:
+            self.async_write_ha_state()
 
     def _apply_power_off(self) -> None:
         """Handle a synthetic power-off push (see MagnetarPowerOff).
@@ -2204,8 +2415,17 @@ class MagnetarMediaPlayer(MediaPlayerEntity, RestoreEntity):  # pyright: ignore[
         if self._artwork is not None:
             self._artwork.reset()
 
-    def _apply_play_state(self, event: MagnetarPlayState) -> None:
-        """Update real power/playback/now-playing state from a push update."""
+    def _apply_play_state(self, event: MagnetarPlayState) -> bool:
+        """Update real power/playback/now-playing state from a push update.
+
+        Returns True when the entity state changed. The position and its
+        time stamp change only when the position differs from the one Home
+        Assistant computes, or together with another change. So a paused
+        player keeps its time stamp.
+        """
+        prev = self._play_state
+        prev_power = self._power_state
+        prev_playback = self._playback_status
         self._power_state = PowerState.ON
         playback = _MAGNETAR_STATE_TO_PLAYBACK.get(event.state.strip().lower())
         if playback is not None:
@@ -2214,28 +2434,55 @@ class MagnetarMediaPlayer(MediaPlayerEntity, RestoreEntity):  # pyright: ignore[
             _LOGGER.debug("Unrecognized Magnetar playback state %r", event.state)
 
         self._play_state = event
-        if event.media_type in _MAGNETAR_AUDIO_MEDIA_TYPES:
-            self._media_content_type = MediaType.MUSIC
-        elif event.media_type in _MAGNETAR_VIDEO_MEDIA_TYPES:
-            self._media_content_type = MediaType.VIDEO
-        else:
-            self._media_content_type = None
+        # The player sends the current time about once per second. Only the
+        # other fields can change the attributes below.
+        changed = (
+            prev is None
+            or prev_power != PowerState.ON
+            or prev_playback != self._playback_status
+            or replace(prev, curr_time=event.curr_time) != event
+        )
+        if changed:
+            if event.media_type in _MAGNETAR_AUDIO_MEDIA_TYPES:
+                self._media_content_type = MediaType.MUSIC
+            elif event.media_type in _MAGNETAR_VIDEO_MEDIA_TYPES:
+                self._media_content_type = MediaType.VIDEO
+            else:
+                self._media_content_type = None
 
-        self._media_title = event.track_title or event.title or event.file_name
-        self._media_artist = event.disc_artist or event.artist
-        self._media_album = event.disc_title
-        self._media_duration = _parse_hhmmss(event.total_time) if event.total_time else None
+            self._media_title = event.track_title or event.title or event.file_name
+            self._media_artist = event.disc_artist or event.artist
+            self._media_album = event.disc_title
+            self._media_duration = _parse_hhmmss(event.total_time) if event.total_time else None
+
+        media_changed = changed
         position = _parse_hhmmss(event.curr_time) if event.curr_time else None
-        if position is not None:
+        # With another change, for example play <-> pause, the position gets a
+        # new time stamp, so Home Assistant computes from the right start.
+        if position is not None and (
+            changed
+            or not _position_is_current(
+                self._media_position,
+                self._media_position_updated_at,
+                position,
+                playing=self.state == MediaPlayerState.PLAYING,
+            )
+        ):
             self._media_position = position
             self._media_position_updated_at = dt_util.utcnow()
-        self._schedule_artwork_fetch()
+            changed = True
+        # A cache hit can write the state at once, so the position must be set first.
+        if media_changed:
+            self._schedule_artwork_fetch()
+        return changed
 
-    def _apply_volume_update(self, event: MagnetarVolumeUpdate) -> None:
-        """Update real volume/mute state from a push update."""
+    def _apply_volume_update(self, event: MagnetarVolumeUpdate) -> bool:
+        """Update real volume/mute state from a push update. Returns True when it changed."""
+        old = (self._is_muted, self._volume_level)
         self._is_muted = event.muted
         if event.volume is not None:
             self._volume_level = event.volume / 100.0
+        return (self._is_muted, self._volume_level) != old
 
     def _schedule_artwork_fetch(self) -> None:
         """Start an artwork fetch if the now-playing track changed.
@@ -2252,14 +2499,22 @@ class MagnetarMediaPlayer(MediaPlayerEntity, RestoreEntity):  # pyright: ignore[
 
     @override
     async def async_will_remove_from_hass(self) -> None:
-        """Run when entity is removed from hass."""
-        if self._reconnect_scheduler is not None:
-            await self._reconnect_scheduler.stop()
-        await self._client.disconnect()
-        if self._artwork is not None:
-            await self._artwork.close()
-        # The entity object can be added again, so start that from a clean state.
-        self._reset_session_state()
+        """Run when entity is removed from hass.
+
+        If the removal is cancelled while it waits for the reconnect attempt,
+        it still closes the connection and drops the session state.
+        """
+        try:
+            if self._reconnect_scheduler is not None:
+                await self._reconnect_scheduler.stop()
+        finally:
+            try:
+                await self._client.disconnect()
+                if self._artwork is not None:
+                    await self._artwork.close()
+            finally:
+                # The entity object can be added again, so start that from a clean state.
+                self._reset_session_state()
 
     def _set_power(self, power: PowerState, playback: PlaybackStatus) -> None:
         """Set the assumed power/playback state and push it to Home Assistant."""
@@ -2267,13 +2522,26 @@ class MagnetarMediaPlayer(MediaPlayerEntity, RestoreEntity):  # pyright: ignore[
         self._playback_status = playback
         self.async_write_ha_state()
 
+    def _check_command(self, name: str, *, accepted: bool) -> None:
+        """Log the command ``name`` when the client could not send it.
+
+        ``name`` is the name of the Home Assistant service, for example
+        ``media_play``.
+
+        The service call does not fail. The log is a warning only while the
+        player is not known to be off.
+        """
+        if not accepted:
+            _log_failed_command(self._client.host, name, warn=self._power_state != PowerState.OFF)
+
     # --- Commands ---
     #
-    # The player never reports state, so it is tracked optimistically. The
-    # fire-and-forget power semantics (Wake-on-LAN, ignoring the send result)
-    # live in ``MagnetarClient``, which returns the assumed ``PowerState``; the
-    # entity just reflects it. Playback and mute, by contrast, are only
-    # meaningful when the player is reachable, so they reflect the send result.
+    # Without the push channel the player reports no state, so it is tracked
+    # optimistically. The fire-and-forget power semantics (Wake-on-LAN,
+    # ignoring the send result) live in ``MagnetarClient``, which returns the
+    # assumed ``PowerState``; the entity just reflects it. Playback and mute,
+    # by contrast, are only meaningful when the player is reachable, so they
+    # reflect the send result.
 
     @override
     async def async_turn_on(self) -> None:
@@ -2288,8 +2556,8 @@ class MagnetarMediaPlayer(MediaPlayerEntity, RestoreEntity):  # pyright: ignore[
     async def async_power_toggle(self) -> None:
         """Toggle power.
 
-        Direction is resolved from the last assumed state (restored across
-        restarts); from off/unknown this wakes the player like ``turn_on``.
+        Direction is resolved from the current power state; from off/unknown
+        this wakes the player like ``turn_on``.
         """
         if self._power_state == PowerState.ON:
             self._set_power(await self._client.power_off(), PlaybackStatus.UNKNOWN)
@@ -2299,7 +2567,9 @@ class MagnetarMediaPlayer(MediaPlayerEntity, RestoreEntity):  # pyright: ignore[
     @override
     async def async_media_play(self) -> None:
         """Start playback, reflecting whether the command was sent."""
-        if await self._client.play():
+        sent = await self._client.play()
+        self._check_command("media_play", accepted=sent)
+        if sent:
             self._power_state = PowerState.ON
             self._playback_status = PlaybackStatus.PLAY
             self.async_write_ha_state()
@@ -2307,78 +2577,88 @@ class MagnetarMediaPlayer(MediaPlayerEntity, RestoreEntity):  # pyright: ignore[
     @override
     async def async_media_pause(self) -> None:
         """Pause playback, reflecting whether the command was sent."""
-        if await self._client.pause():
+        sent = await self._client.pause()
+        self._check_command("media_pause", accepted=sent)
+        if sent:
             self._playback_status = PlaybackStatus.PAUSE
             self.async_write_ha_state()
 
     @override
     async def async_media_stop(self) -> None:
         """Stop playback, reflecting whether the command was sent."""
-        if await self._client.stop():
+        sent = await self._client.stop()
+        self._check_command("media_stop", accepted=sent)
+        if sent:
             self._playback_status = PlaybackStatus.STOP
             self.async_write_ha_state()
 
     @override
     async def async_media_next_track(self) -> None:
         """Send next track command."""
-        await self._client.next_track()
+        self._check_command("media_next_track", accepted=await self._client.next_track())
 
     @override
     async def async_media_previous_track(self) -> None:
         """Send previous track command."""
-        await self._client.previous_track()
+        self._check_command("media_previous_track", accepted=await self._client.previous_track())
 
     @override
     async def async_volume_up(self) -> None:
         """Raise volume by one step."""
-        await self._client.volume_up()
+        self._check_command("volume_up", accepted=await self._client.volume_up())
 
     @override
     async def async_volume_down(self) -> None:
         """Lower volume by one step."""
-        await self._client.volume_down()
+        self._check_command("volume_down", accepted=await self._client.volume_down())
 
     @override
     async def async_mute_volume(self, mute: bool) -> None:
-        """Toggle mute (blind - the player reports no mute state)."""
+        """Toggle mute when ``mute`` differs from the last known mute state.
+
+        The client has only a mute toggle. Push updates report the real mute
+        state.
+        """
         if mute == self._is_muted:
             return
-        if await self._client.mute_toggle():
+        sent = await self._client.mute_toggle()
+        self._check_command("volume_mute", accepted=sent)
+        if sent:
             self._is_muted = mute
             self.async_write_ha_state()
 
     async def async_dimmer(self) -> None:
         """Cycle the front-panel dimmer."""
-        await self._client.dimmer()
+        self._check_command("dimmer", accepted=await self._client.dimmer())
 
     async def async_pure_audio_toggle(self) -> None:
-        """Toggle Pure Tone mode."""
-        await self._client.pure_audio_toggle()
+        """Toggle Pure Audio mode."""
+        self._check_command("pure_audio_toggle", accepted=await self._client.pure_audio_toggle())
 
     async def async_info_toggle(self) -> None:
         """Show/hide on-screen display."""
-        await self._client.info_toggle()
+        self._check_command("info_toggle", accepted=await self._client.info_toggle())
 
     async def async_audio_language_toggle(self) -> None:
         """Cycle audio language/channel."""
-        await self._client.audio_language_toggle()
+        self._check_command("audio_language_toggle", accepted=await self._client.audio_language_toggle())
 
     async def async_subtitle_toggle(self) -> None:
         """Cycle subtitle language."""
-        await self._client.subtitle_toggle()
+        self._check_command("subtitle_toggle", accepted=await self._client.subtitle_toggle())
 
     async def async_zoom(self) -> None:
         """Cycle zoom / aspect-ratio mode."""
-        await self._client.zoom()
+        self._check_command("zoom", accepted=await self._client.zoom())
 
     async def async_eject(self) -> None:
         """Toggle the disc tray open/closed."""
-        await self._client.eject_toggle()
+        self._check_command("eject", accepted=await self._client.eject_toggle())
 
     async def async_fast_forward(self) -> None:
         """Fast forward (cycles through the player's FF speeds)."""
-        await self._client.fast_forward()
+        self._check_command("fast_forward", accepted=await self._client.fast_forward())
 
     async def async_fast_reverse(self) -> None:
         """Fast reverse (cycles through the player's rewind speeds)."""
-        await self._client.fast_reverse()
+        self._check_command("fast_reverse", accepted=await self._client.fast_reverse())
