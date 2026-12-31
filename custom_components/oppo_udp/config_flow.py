@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 from typing import TYPE_CHECKING, Any, override
 from urllib.parse import urlsplit
@@ -10,6 +11,7 @@ import probatio as vol
 
 from homeassistant.config_entries import ConfigFlow, ConfigFlowResult
 from homeassistant.const import CONF_HOST, CONF_MAC, CONF_NAME, CONF_PORT
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.service_info.ssdp import ATTR_UPNP_FRIENDLY_NAME, ATTR_UPNP_MODEL_NAME
 
 from .const import (
@@ -47,10 +49,13 @@ _SSDP_MODEL_MAP = {
 
 _LOGGER = logging.getLogger(__name__)
 
+# A TCP port. The form rejects other values before any connection check.
+_PORT = vol.All(int, vol.Range(min=1, max=65535))
+
 STEP_USER_DATA_SCHEMA = vol.Schema(
     {
         vol.Required(CONF_HOST): str,
-        vol.Required(CONF_PORT, default=DEFAULT_PORT): int,
+        vol.Required(CONF_PORT, default=DEFAULT_PORT): _PORT,
         vol.Required(CONF_NAME, default="Oppo UDP-203"): str,
         vol.Required(CONF_MODEL, default=MODEL_UDP203): vol.In(MODELS),
         # Required for Magnetar players (used for Wake-on-LAN); ignored for Oppo.
@@ -58,23 +63,73 @@ STEP_USER_DATA_SCHEMA = vol.Schema(
     }
 )
 
+STEP_RECONFIGURE_SCHEMA = vol.Schema(
+    {
+        vol.Required(CONF_HOST): str,
+        vol.Required(CONF_PORT): _PORT,
+    }
+)
+
+STEP_RECONFIGURE_MAGNETAR_SCHEMA = STEP_RECONFIGURE_SCHEMA.extend({vol.Required(CONF_MAC): str})
+
 
 def _normalize_host(host: str) -> str:
-    """Normalize a user-supplied host (port and brackets handled separately).
+    """Normalize a host from the user or from discovery.
 
     Strips whitespace, removes IPv6 bracket framing, and discards a trailing
     ``:port`` for plain hostnames or IPv4 literals (the port is configured
-    separately). Bare IPv6 literals are returned unchanged because they cannot
+    separately). Host names become lower case. A bare IPv6 literal cannot
     carry a port without brackets.
+    An IPv6 literal gets its short lower-case form, so "2001:DB8::1" and
+    "2001:db8:0::1" give the same host, unique ID and device identifier.
+    Text in brackets that is not an IPv6 literal is normalized like a host
+    given without brackets.
     """
     normalized = host.strip()
     if normalized.startswith("["):
         end = normalized.find("]")
         if end > 0:
-            return normalized[1:end]
+            inner = normalized[1:end]
+            try:
+                return str(ipaddress.IPv6Address(inner))
+            except ValueError:
+                # The inner text is shorter, so this ends.
+                return _normalize_host(inner)
     if normalized.count(":") >= 2:
+        return _short_ipv6(normalized)
+    try:
+        # Strip again: whitespace before a "#" or "/" stays in the host name.
+        return (urlsplit(f"//{normalized}").hostname or normalized).strip()
+    except ValueError:
+        # For example a single "[": the connection check rejects it later.
         return normalized
-    return urlsplit(f"//{normalized}").hostname or normalized
+
+
+def _short_ipv6(host: str) -> str:
+    """Return the short lower-case form of an IPv6 literal, or ``host`` when it is not one."""
+    try:
+        return str(ipaddress.IPv6Address(host))
+    except ValueError:
+        return host
+
+
+def _effective_port(model: str, port: int) -> int:
+    """Return the port to use: port 23 for a pre-20X or Magnetar model means the model's own port."""
+    if port == DEFAULT_PORT:
+        if model in MAGNETAR_MODELS:
+            return MAGNETAR_PORT
+        if model in PRE_20X_MODELS:
+            return MODEL_DEFAULT_PORTS[model]
+    return port
+
+
+def _device_identifier(host: str) -> tuple[str, str]:
+    """Return the device registry identifier of the player at ``host``.
+
+    It must match the identifier in ``device_info`` of the media player
+    entities.
+    """
+    return (DOMAIN, host)
 
 
 class OppoUDPConfigFlow(ConfigFlow, domain=DOMAIN):
@@ -101,22 +156,104 @@ class OppoUDPConfigFlow(ConfigFlow, domain=DOMAIN):
             # config entry all agree (handles bracketed IPv6, stray whitespace,
             # and case-folding for the unique ID lookup).
             normalized_host = _normalize_host(user_input[CONF_HOST])
-            user_input[CONF_HOST] = normalized_host
+            user_input = {**user_input, CONF_HOST: normalized_host}
+            # The check can change the port, so it gets a copy and the form
+            # keeps the port that the user entered.
+            data = dict(user_input)
 
-            await self.async_set_unique_id(normalized_host.lower())
-            self._abort_if_unique_id_configured()
-
-            if user_input[CONF_MODEL] in MAGNETAR_MODELS:
-                errors = await self._async_validate_magnetar(user_input)
+            if not normalized_host:
+                errors = {CONF_HOST: "invalid_host"}
             else:
-                errors = await self._async_validate_oppo(user_input)
+                await self.async_set_unique_id(normalized_host.lower())
+                self._abort_if_unique_id_configured()
+                errors = await self._async_validate(data)
 
             if not errors:
-                return self.async_create_entry(title=user_input[CONF_NAME], data=user_input)
+                return self.async_create_entry(title=data[CONF_NAME], data=data)
 
         return self.async_show_form(
             step_id="user",
-            data_schema=STEP_USER_DATA_SCHEMA,
+            # After a failed check, show what the user entered.
+            data_schema=self.add_suggested_values_to_schema(STEP_USER_DATA_SCHEMA, user_input),
+            errors=errors,
+        )
+
+    async def async_step_reconfigure(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        """Change the host, port and (for Magnetar) MAC address of an existing entry.
+
+        The unique ID of an entry is its host. When the host changes, the
+        unique ID follows the new host, the same as for a new entry, so
+        discovery of the new address finds the entry and the old address is
+        free for another player. Another flow of the new host, for example a
+        discovery after the player got a new address, does not stop the
+        change: the save aborts that flow, and a failed check keeps it.
+        Another entry with the new host aborts the change. An entry whose
+        host does not change keeps its unique ID, unless the unique ID has an
+        older form of the host.
+        The entity unique ID uses the entry ID, so it does not
+        change, and the device of the entry moves to the new host.
+
+        The connection check runs only when the host or the port changes.
+        The entry's own client stays connected during the flow, and some
+        players can accept only one control connection, so a check of the same
+        address can fail. A connection does not check the Magnetar MAC
+        address, so a new MAC with the same address is only checked for its
+        form. A save with no change does not reload the entry.
+        """
+        entry = self._get_reconfigure_entry()
+        # The same default as the media player setup uses.
+        model = entry.data.get(CONF_MODEL, MODEL_UDP203)
+        is_magnetar = model in MAGNETAR_MODELS
+        schema = STEP_RECONFIGURE_MAGNETAR_SCHEMA if is_magnetar else STEP_RECONFIGURE_SCHEMA
+        errors: dict[str, str] = {}
+
+        if user_input is not None:
+            host = _normalize_host(user_input[CONF_HOST])
+            data: dict[str, Any] = {**entry.data, **user_input, CONF_HOST: host, CONF_MODEL: model}
+            if not host:
+                errors = {CONF_HOST: "invalid_host"}
+            else:
+                old_host = str(entry.data.get(CONF_HOST, ""))
+                unique_id = entry.unique_id
+                same_host = host.lower() == _normalize_host(old_host).lower()
+                # A new host, or the same host in an older form (for example
+                # an IPv6 literal before its short form was used).
+                new_unique_id = unique_id != host.lower()
+                if new_unique_id:
+                    unique_id = host.lower()
+                    # A discovery flow of the new host does not stop the
+                    # reconfigure: the save below aborts it.
+                    await self.async_set_unique_id(unique_id, raise_on_progress=False)
+                    # Another entry already uses the new host.
+                    self._abort_if_unique_id_configured()
+                data[CONF_PORT] = _effective_port(model, data[CONF_PORT])
+                if not same_host or data[CONF_PORT] != entry.data.get(CONF_PORT):
+                    errors = await self._async_validate(data)
+                elif is_magnetar and parse_mac(str(data.get(CONF_MAC, ""))) is None:
+                    # A connection does not check the MAC address, so only its form is checked.
+                    errors = {CONF_MAC: "invalid_mac"}
+                # After a failed check, the flow keeps the unique ID of the new
+                # host while the form is open. A discovery of that host aborts
+                # with already_in_progress until the form closes.
+                if not errors:
+                    if new_unique_id:
+                        # The entry takes over the new host, so the other
+                        # flows of that host, for example a discovery, end.
+                        for flow in self._async_in_progress(
+                            include_uninitialized=True, match_context={"unique_id": unique_id}
+                        ):
+                            self.hass.config_entries.flow.async_abort(flow["flow_id"])
+                    if host != old_host:
+                        self._move_device(entry.entry_id, old_host, host)
+                    # A save with no change keeps the running connection.
+                    return self.async_update_reload_and_abort(
+                        entry, unique_id=unique_id, data=data, reload_even_if_entry_is_unchanged=False
+                    )
+            user_input = {**user_input, CONF_HOST: host}
+
+        return self.async_show_form(
+            step_id="reconfigure",
+            data_schema=self.add_suggested_values_to_schema(schema, user_input or entry.data),
             errors=errors,
         )
 
@@ -140,7 +277,9 @@ class OppoUDPConfigFlow(ConfigFlow, domain=DOMAIN):
             self.context["title_placeholders"] = {"name": self._discovered_name}
             return await self.async_step_magnetar_confirm()
 
-        self._discovered_port = int(discovery_info[CONF_PORT])
+        # ``discovery.py`` gives the port as an int.
+        port: int = discovery_info[CONF_PORT]
+        self._discovered_port = port
         self._discovered_name = str(discovery_info[CONF_NAME])
         self._discovered_model = discovery_info.get(CONF_MODEL)
         self.context["title_placeholders"] = {"name": self._discovered_name}
@@ -159,6 +298,7 @@ class OppoUDPConfigFlow(ConfigFlow, domain=DOMAIN):
         host = urlsplit(discovery_info.ssdp_location or "").hostname
         if model is None or not host:
             return self.async_abort(reason="not_oppo_player")
+        host = _short_ipv6(host)
 
         await self.async_set_unique_id(host.lower())
         self._abort_if_unique_id_configured()
@@ -203,11 +343,14 @@ class OppoUDPConfigFlow(ConfigFlow, domain=DOMAIN):
 
         return self.async_show_form(
             step_id="discovery_confirm",
-            data_schema=vol.Schema(
-                {
-                    vol.Required(CONF_NAME, default=self._discovered_name): str,
-                    vol.Required(CONF_MODEL, default=default_model): vol.In(model_candidates),
-                }
+            data_schema=self.add_suggested_values_to_schema(
+                vol.Schema(
+                    {
+                        vol.Required(CONF_NAME, default=self._discovered_name): str,
+                        vol.Required(CONF_MODEL, default=default_model): vol.In(model_candidates),
+                    }
+                ),
+                user_input,
             ),
             description_placeholders={"host": self._discovered_host, "port": str(self._discovered_port)},
             errors=errors,
@@ -236,15 +379,42 @@ class OppoUDPConfigFlow(ConfigFlow, domain=DOMAIN):
 
         return self.async_show_form(
             step_id="magnetar_confirm",
-            data_schema=vol.Schema(
-                {
-                    vol.Required(CONF_NAME, default=self._discovered_name): str,
-                    vol.Required(CONF_MAC, default=""): str,
-                }
+            data_schema=self.add_suggested_values_to_schema(
+                vol.Schema(
+                    {
+                        vol.Required(CONF_NAME, default=self._discovered_name): str,
+                        vol.Required(CONF_MAC, default=""): str,
+                    }
+                ),
+                user_input,
             ),
             description_placeholders={"host": self._discovered_host},
             errors=errors,
         )
+
+    def _move_device(self, entry_id: str, old_host: str, new_host: str) -> None:
+        """Move the device of the entry from the identifier of ``old_host`` to the one of ``new_host``.
+
+        Runs before the reload, so the entity keeps its device. When a device
+        of the entry already has the new identifier, nothing changes and the
+        entity uses that device.
+        """
+        registry = dr.async_get(self.hass)
+        old_id = _device_identifier(old_host)
+        new_id = _device_identifier(new_host)
+        devices = dr.async_entries_for_config_entry(registry, entry_id)
+        if any(new_id in device.identifiers for device in devices):
+            return
+        for device in devices:
+            if old_id in device.identifiers:
+                registry.async_update_device(device.id, new_identifiers=(device.identifiers - {old_id}) | {new_id})
+
+    @classmethod
+    async def _async_validate(cls, user_input: dict[str, Any]) -> dict[str, str]:
+        """Validate an entry with the check for its model."""
+        if user_input[CONF_MODEL] in MAGNETAR_MODELS:
+            return await cls._async_validate_magnetar(user_input)
+        return await cls._async_validate_oppo(user_input)
 
     @staticmethod
     async def _async_validate_oppo(user_input: dict[str, Any]) -> dict[str, str]:
@@ -257,8 +427,7 @@ class OppoUDPConfigFlow(ConfigFlow, domain=DOMAIN):
         """
         model = user_input[CONF_MODEL]
         use_remote = model in PRE_20X_MODELS
-        if use_remote and user_input[CONF_PORT] == DEFAULT_PORT:
-            user_input[CONF_PORT] = MODEL_DEFAULT_PORTS[model]
+        user_input[CONF_PORT] = _effective_port(model, user_input[CONF_PORT])
         client = OppoClient(user_input[CONF_HOST], port=user_input[CONF_PORT], use_remote_framing=use_remote)
         try:
             if await client.connect() is not ConnectResult.FAILED:
@@ -286,9 +455,7 @@ class OppoUDPConfigFlow(ConfigFlow, domain=DOMAIN):
         if parse_mac(user_input.get(CONF_MAC, "")) is None:
             return {CONF_MAC: "invalid_mac"}
 
-        if user_input[CONF_PORT] == DEFAULT_PORT:
-            user_input[CONF_PORT] = MAGNETAR_PORT
-        port = user_input[CONF_PORT]
+        port = user_input[CONF_PORT] = _effective_port(MODEL_MAGNETAR, user_input[CONF_PORT])
         client = MagnetarClient(user_input[CONF_HOST], user_input[CONF_MAC], port=port)
         try:
             if await client.connect() is not ConnectResult.FAILED:

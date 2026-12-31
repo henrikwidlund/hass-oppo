@@ -31,15 +31,31 @@
           "name": "Name",
           "mac": "MAC address"
         }
+      },
+      "reconfigure": {
+        "title": "Reconfigure player",
+        "description": "Change the address of the player. The player must be reachable to save a changed host or port.",
+        "data": {
+          "host": "Host / IP Address",
+          "port": "Port",
+          "mac": "MAC address"
+        },
+        "data_description": {
+          "port": "UDP-203/205 use 23, BDP-83 uses 19999, BDP-93/95/103/105 use 48360, Magnetar uses 8102. For a BDP model or Magnetar, port 23 is saved as the port of that model.",
+          "mac": "Used to wake the player on power on."
+        }
       }
     },
     "error": {
       "cannot_connect": "Unable to connect to the player. Please check the IP address and ensure the player is powered on.",
+      "invalid_host": "Enter a host name or IP address.",
       "invalid_mac": "Enter a valid MAC address (e.g. 00:11:22:33:44:55). Required for Magnetar players."
     },
     "abort": {
       "already_configured": "This player is already configured.",
-      "not_oppo_player": "The discovered UPnP device isn't a recognized Oppo player."
+      "already_in_progress": "A setup of this player is already in progress.",
+      "not_oppo_player": "The discovered UPnP device isn't a recognized Oppo player.",
+      "reconfigure_successful": "The player settings were saved."
     }
   },
   "entity": {
