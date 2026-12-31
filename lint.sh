@@ -5,4 +5,4 @@ set -euo pipefail
 uv run --frozen --no-build --no-sync ruff check custom_components/ tests/ --fix && \
 uv run --frozen --no-build --no-sync ruff format --check custom_components/ tests/ && \
 uv run --frozen --no-build --no-sync python -m pyright custom_components/ tests/ && \
-uv run --frozen --no-build --no-sync pytest -q
+uv run --frozen --no-build --no-sync pytest -q --cov --cov-report=term

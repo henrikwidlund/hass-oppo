@@ -11,10 +11,12 @@ dependencies = [
 
 [dependency-groups]
 dev = [
-    "ruff==0.17.8",
     "pyright==1.1.414",
     "pytest==9.2.0",
     "pytest-asyncio==1.5.0",
+    "pytest-cov==7.1.0",
+    "pytest-timeout==2.4.0",
+    "ruff==0.17.8",
 ]
 
 [tool.ruff]
@@ -139,3 +141,13 @@ testpaths = ["tests"]
 pythonpath = ["."]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
+# A test that hangs fails after this many seconds.
+timeout = 30
+
+[tool.coverage.run]
+source = ["custom_components"]
+branch = true
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true
