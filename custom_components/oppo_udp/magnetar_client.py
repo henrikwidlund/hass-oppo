@@ -15,26 +15,24 @@ to the player's fixed listening port (8102).
 from __future__ import annotations
 
 import asyncio
+import codecs
 from dataclasses import dataclass
 import html
 import logging
 import re
-import socket
 from typing import TYPE_CHECKING, override
 
 import defusedxml.ElementTree as DefusedET
 
-from .const import MAGNETAR_PORT
-from .oppo_client import PowerState, enable_tcp_keepalive
+from .const import COMMAND_INTERVAL, DEFAULT_TIMEOUT, MAGNETAR_PORT
+from .oppo_client import PowerState, set_socket_options
+from .parse_util import parse_ascii_int
 from .streaming_client import ConnectResult, StreamingTcpClient
 
 if TYPE_CHECKING:
     from xml.etree.ElementTree import Element
 
 _LOGGER = logging.getLogger(__name__)
-
-DEFAULT_TIMEOUT = 3.0
-COMMAND_INTERVAL = 0.1  # 100ms between commands (rate limiting)
 
 # Wake-on-LAN magic packets are broadcast to the discard port.
 _WOL_PORT = 9
@@ -47,10 +45,15 @@ _IDENTIFY_COMMAND = "APP"
 _MESSAGE_OPEN = "<message>"
 _MESSAGE_CLOSE = "</message>"
 _READ_CHUNK_SIZE = 4096
+# Maximum characters kept for a message that is not complete yet.
 # The reference app has no such cap and just keeps appending until a
 # self-contained chunk resets the buffer; this guards against an unbounded
 # growth if the player ever sends something that never closes.
 _MAX_PUSH_BUFFER_SIZE = 65536
+# Highest volume in a push message.
+_MAX_VOLUME = 100
+# Finds the command name of a push message for the debug log.
+_CMD_RE = re.compile(r"<cmd>([^<]{0,64})</cmd>")
 
 
 def parse_mac(mac: str) -> bytes | None:
@@ -134,9 +137,10 @@ def _text(data: Element, tag: str) -> str | None:
     The player's own XML serializer double-escapes entities (confirmed
     against a real capture: literal ``&amp;amp;`` on the wire, which decodes
     to ``&amp;`` after normal XML parsing instead of ``&``). A second
-    ``html.unescape`` pass resolves that; it's a no-op for text that was only
-    escaped once, since a lone ``&`` from a correct single decode never
-    matches another entity pattern.
+    ``html.unescape`` pass resolves that. The pass also changes text that
+    was escaped only once when the decoded text looks like an entity: a
+    literal ``&lt;`` becomes ``<``, and ``&not`` without a semicolon
+    becomes ``¬``.
     """
     value = data.findtext(tag)
     if not value:
@@ -175,10 +179,14 @@ def _parse_play_state(data: Element) -> MagnetarPlayState | None:
 
 
 def _parse_volume_update(data: Element) -> MagnetarVolumeUpdate:
-    """Build a MagnetarVolumeUpdate from an ``UpdateVolume`` message's ``<data>`` element."""
+    """Build a MagnetarVolumeUpdate from an ``UpdateVolume`` message's ``<data>`` element.
+
+    A volume above ``_MAX_VOLUME`` is dropped (None), because the volume
+    level is ``volume / 100`` and must be in 0..1.
+    """
     mute_text = (_text(data, "mute") or "").strip().lower()
-    volume_text = _text(data, "volume")
-    volume = int(volume_text) if volume_text is not None and volume_text.isdigit() else None
+    volume_text = (_text(data, "volume") or "").strip()
+    volume = parse_ascii_int(volume_text, _MAX_VOLUME)
     return MagnetarVolumeUpdate(muted=mute_text == "true", volume=volume)
 
 
@@ -198,7 +206,14 @@ def _parse_push_message(xml_text: str) -> MagnetarPushEvent | None:
     try:
         root = DefusedET.fromstring(xml_text)
     except Exception:
-        _LOGGER.debug("Failed to parse Magnetar push message: %r", xml_text, exc_info=True)
+        # The message can hold media titles, so log only its size and command.
+        cmd_match = _CMD_RE.search(xml_text)
+        _LOGGER.debug(
+            "Failed to parse Magnetar push message (%d characters, cmd %r)",
+            len(xml_text),
+            cmd_match.group(1) if cmd_match else None,
+            exc_info=True,
+        )
         return None
 
     operation = root.find("operation")
@@ -222,17 +237,24 @@ def _parse_push_message(xml_text: str) -> MagnetarPushEvent | None:
 
 
 def _extract_message(buffer: str) -> tuple[str | None, str]:
-    """Pull one complete ``<message>...</message>`` span out of ``buffer``.
+    """Pull the first complete ``<message>...</message>`` span out of ``buffer``.
 
-    Returns ``(message_xml, remaining_buffer)``; ``message_xml`` is None when
-    the buffer doesn't yet contain a complete message.
+    Returns ``(message_xml, remaining_buffer)``. Text before the span's
+    ``<message>`` tag is dropped, so the stream gets back in sync after
+    garbage or a cut message. When there is no complete message,
+    ``message_xml`` is None and ``remaining_buffer`` starts at the first
+    ``<message>`` tag; with no such tag it keeps only the last characters,
+    which may be the start of a tag split across reads.
     """
     start = buffer.find(_MESSAGE_OPEN)
     if start == -1:
-        return None, buffer
-    end = buffer.find(_MESSAGE_CLOSE, start)
+        keep = len(_MESSAGE_OPEN) - 1
+        return None, buffer[-keep:] if len(buffer) > keep else buffer
+    end = buffer.find(_MESSAGE_CLOSE, start + len(_MESSAGE_OPEN))
     if end == -1:
-        return None, buffer
+        return None, buffer[start:] if start else buffer
+    # A message cut short is followed by a new start tag; use the last one.
+    start = buffer.rfind(_MESSAGE_OPEN, start, end)
     end += len(_MESSAGE_CLOSE)
     return buffer[start:end], buffer[end:]
 
@@ -245,6 +267,7 @@ class MagnetarClient(StreamingTcpClient[MagnetarPushEvent]):
         super().__init__(host, port)
         self._mac = mac
         self._last_command_time: float = 0.0
+        self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
 
     @override
     async def _open_connection(self) -> bool:
@@ -256,8 +279,7 @@ class MagnetarClient(StreamingTcpClient[MagnetarPushEvent]):
             )
             raw_sock = self._writer.get_extra_info("socket")
             if raw_sock is not None:
-                raw_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                enable_tcp_keepalive(raw_sock)
+                set_socket_options(raw_sock)
             self._connected = True
             _LOGGER.debug("Connected to Magnetar player at %s:%s", self._host, self._port)
         except OSError:
@@ -298,8 +320,10 @@ class MagnetarClient(StreamingTcpClient[MagnetarPushEvent]):
     async def _send_command(self, command: str) -> bool:
         """Send a command and confirm the write succeeded.
 
-        The player replies with ``ack``; the response carries no state, so it
-        is drained only to detect a dropped connection.
+        The player replies with ``ack``. This method does not read the reply:
+        only the streaming reader reads the socket, and it skips text outside
+        ``<message>`` blocks. A dropped connection shows as a write error here
+        or as the end of the stream in the reader.
         """
         async with self._lock:
             if await self._connect_locked() is ConnectResult.FAILED:
@@ -344,22 +368,14 @@ class MagnetarClient(StreamingTcpClient[MagnetarPushEvent]):
 
         Returns the (possibly still partial) remaining buffer.
         """
-        text = chunk.decode("utf-8", errors="replace")
-        # A self-contained chunk (both tags present) resets the buffer,
-        # otherwise a split message keeps accumulating.
-        buffer = text if _MESSAGE_OPEN in text and _MESSAGE_CLOSE in text else buffer + text
-
-        if len(buffer) > _MAX_PUSH_BUFFER_SIZE:
-            _LOGGER.warning(
-                "Magnetar push buffer exceeded %d bytes without a complete message, discarding",
-                _MAX_PUSH_BUFFER_SIZE,
-            )
-            return ""
+        # The incremental decoder keeps a multi-byte character that is split
+        # across reads until its last byte comes.
+        buffer += self._decoder.decode(chunk)
 
         while True:
             message_xml, buffer = _extract_message(buffer)
             if message_xml is None:
-                return buffer
+                break
             try:
                 event = _parse_push_message(message_xml)
             except Exception:
@@ -368,24 +384,38 @@ class MagnetarClient(StreamingTcpClient[MagnetarPushEvent]):
             if event is not None:
                 self._enqueue_streaming_event(event)
 
+        if len(buffer) > _MAX_PUSH_BUFFER_SIZE:
+            _LOGGER.warning(
+                "Magnetar push buffer exceeded %d characters without a complete message, discarding",
+                _MAX_PUSH_BUFFER_SIZE,
+            )
+            return ""
+        return buffer
+
     @override
     async def _streaming_loop(self) -> None:
         """Background loop reading and parsing push messages from the player."""
         buffer = ""
+        # Each run of the loop starts with an empty buffer, so the decoder starts empty too.
+        self._decoder.reset()
+        # The stream of the connection this reader started on.
+        reader = self._reader
         try:
-            while self._connected and self._reader:
+            while reader is not None and self._connected:
                 try:
-                    chunk = await self._reader.read(_READ_CHUNK_SIZE)
+                    chunk = await reader.read(_READ_CHUNK_SIZE)
                 except asyncio.CancelledError:
                     raise
                 except OSError:
                     _LOGGER.debug("Magnetar streaming connection lost")
-                    self._connected = False
+                    self._mark_connection_lost()
                     break
 
                 if not chunk:
                     _LOGGER.debug("Magnetar streaming connection closed by peer")
-                    self._connected = False
+                    self._mark_connection_lost()
+                    break
+                if not self._is_current_reader():
                     break
 
                 buffer = self._process_chunk(buffer, chunk)
@@ -468,7 +498,7 @@ class MagnetarClient(StreamingTcpClient[MagnetarPushEvent]):
         return await self._send_command("DIM")
 
     async def pure_audio_toggle(self) -> bool:
-        """Toggle Pure Tone mode (disables video output)."""
+        """Toggle Pure Audio mode, like the Pure tone key (disables video output)."""
         return await self._send_command("PUR")
 
     async def info_toggle(self) -> bool:
