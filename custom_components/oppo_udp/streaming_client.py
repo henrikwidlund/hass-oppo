@@ -20,12 +20,30 @@ from enum import Enum
 import logging
 from typing import TYPE_CHECKING
 
+from .task_util import cancel_and_wait, request_cancel
+
 if TYPE_CHECKING:
     from collections.abc import Callable
 
 _LOGGER = logging.getLogger(__name__)
 
 DEFAULT_STREAM_EVENT_QUEUE_SIZE = 128
+# Maximum time in seconds to wait for a closed transport to finish closing.
+WAIT_CLOSED_TIMEOUT = 2.0
+
+
+async def _close_writer(writer: asyncio.StreamWriter) -> None:
+    """Close the transport and wait at most ``WAIT_CLOSED_TIMEOUT`` for it to finish.
+
+    The wait is bounded, because callers may hold ``_lock`` or block a new
+    reader. Errors, the timeout included, are logged at debug level.
+    """
+    try:
+        writer.close()
+        async with asyncio.timeout(WAIT_CLOSED_TIMEOUT):
+            await writer.wait_closed()
+    except Exception:
+        _LOGGER.debug("Error closing writer", exc_info=True)
 
 
 class ConnectResult(Enum):
@@ -57,6 +75,8 @@ class StreamingTcpClient[EventT]:
         self._streaming_callbacks: list[Callable[[EventT], None]] = []
         self._disconnect_callback: Callable[[], None] | None = None
         self._stop_streaming_requested = False
+        # Count of stop_streaming() calls; a start skips when a stop came after it.
+        self._stop_count = 0
         self._event_queue: asyncio.Queue[EventT] | None = None
         # Serializes connects, commands and the reader start.
         self._lock = asyncio.Lock()
@@ -75,22 +95,39 @@ class StreamingTcpClient[EventT]:
 
     @property
     def streaming(self) -> bool:
-        """Return True while the background reader runs and is not shutting down."""
+        """Return True while the background reader runs, until its cleanup starts.
+
+        A reader that got a cancel request still counts as streaming until it
+        reaches ``_finalize_streaming_loop`` or until its task ends.
+        """
         return self._reader_active and self._streaming_task is not None and not self._streaming_task.done()
 
     async def _teardown_connection(self) -> None:
-        """Close the transport and clear stream references."""
+        """Close the transport and clear stream references.
+
+        Use it only while the reader does not run: a running reader owns this
+        state and clears it in ``_finalize_streaming_loop`` (see
+        ``_drop_connection``).
+        """
         self._connected = False
         writer = self._writer
         self._writer = None
         self._reader = None
-        if writer is None:
-            return
-        try:
+        if writer is not None:
+            await _close_writer(writer)
+
+    def _close_connection_now(self) -> None:
+        """Close the transport and clear stream references without waiting.
+
+        For a task that is being cancelled. Like ``_teardown_connection``, use
+        it only while the reader does not run.
+        """
+        self._connected = False
+        writer = self._writer
+        self._writer = None
+        self._reader = None
+        if writer is not None:
             writer.close()
-            await writer.wait_closed()
-        except Exception:
-            _LOGGER.debug("Error closing writer during teardown", exc_info=True)
 
     async def connect(self) -> ConnectResult:
         """Open the connection unless it is already open."""
@@ -100,8 +137,10 @@ class StreamingTcpClient[EventT]:
     async def disconnect(self) -> None:
         """Stop streaming and close the connection. The client does not connect again until ``reopen()``."""
         self._closed = True
-        await self.stop_streaming()
-        await self._teardown_connection()
+        try:
+            await self.stop_streaming()
+        finally:
+            await self._teardown_connection()
 
     def reopen(self) -> None:
         """Allow new connections after ``disconnect()``."""
@@ -142,14 +181,6 @@ class StreamingTcpClient[EventT]:
             return
         await self._teardown_connection()
 
-    @staticmethod
-    async def _cancel_task(task: asyncio.Task[None] | None) -> None:
-        """Cancel a task and wait for completion."""
-        if task and not task.done():
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
-
     def _clear_event_queue(self) -> None:
         """Drop any queued events and release the queue."""
         queue = self._event_queue
@@ -175,14 +206,22 @@ class StreamingTcpClient[EventT]:
 
         Takes ``_lock``, so no command reads the socket while the reader
         starts. Does nothing when the connection is not open or the client
-        is closed.
+        is closed. A reader that is still shutting down is waited for first:
+        its cleanup reads ``_stop_streaming_requested``, which this method
+        resets. Calls act in call order: when ``stop_streaming`` is called
+        while this call waits for the lock or the old reader, this call does
+        nothing.
 
         Args:
             callback: Called with each streaming event.
             on_disconnect: Optional callback called when the connection is lost.
         """
+        stops = self._stop_count
         async with self._lock:
-            if self.connected and not self._closed:
+            task = self._streaming_task
+            if task is not None and not task.done() and (self._stop_streaming_requested or not self._reader_active):
+                await asyncio.wait((task,))
+            if self._stop_count == stops and self.connected and not self._closed:
                 self._start_streaming_locked(callback, on_disconnect)
 
     def _start_streaming_locked(
@@ -208,17 +247,52 @@ class StreamingTcpClient[EventT]:
         self._streaming_task = asyncio.create_task(self._streaming_loop())
 
     async def stop_streaming(self) -> None:
-        """Stop streaming updates."""
+        """Stop streaming updates.
+
+        The dispatcher, queue and callbacks are cleared and both tasks get
+        their cancel request before the first wait. So a cancel of the caller
+        cannot leave this state set, and it cannot clear the state of a later
+        ``start_streaming``. A ``start_streaming`` that was called earlier and
+        still waits does not start a reader after this call.
+        """
+        self._stop_count += 1
         self._stop_streaming_requested = True
-
-        await self._cancel_task(self._streaming_task)
-        self._streaming_task = None
-
-        await self._cancel_task(self._dispatcher_task)
+        streaming_task = self._streaming_task
+        dispatcher_task = self._dispatcher_task
         self._dispatcher_task = None
-
+        request_cancel(dispatcher_task)
         self._clear_event_queue()
         self._streaming_callbacks.clear()
+        if streaming_task is not None:
+            # Runs when the reader ends, also when the caller is cancelled
+            # before that. When the reader ends during the wait below, it
+            # runs before that wait returns.
+            streaming_task.add_done_callback(self._on_stopped_reader_done)
+        # Sends the cancel request to the reader before it waits.
+        await cancel_and_wait(streaming_task)
+        await cancel_and_wait(dispatcher_task)
+
+    def _on_stopped_reader_done(self, task: asyncio.Task[None]) -> None:
+        """Clear the state of a stopped reader that never ran its cleanup.
+
+        A reader that was cancelled before its first step does not run
+        ``_finalize_streaming_loop``, so it is still the current reader here.
+        A reader that ran, or a newer reader, is not touched.
+        """
+        if self._streaming_task is not task:
+            return
+        self._streaming_task = None
+        self._reader_active = False
+        self._clear_unstarted_reader_state()
+
+    def _clear_unstarted_reader_state(self) -> None:
+        """Clear the state of a reader that was cancelled before its first step.
+
+        Called when a reader stopped by ``stop_streaming`` ends, in place of
+        the reader's own cleanup.
+        Subclasses override it, for example to end a command that waits for
+        a reply from that reader.
+        """
 
     def _enqueue_streaming_event(self, event: EventT) -> None:
         """Enqueue event without blocking the socket reader."""
@@ -259,39 +333,59 @@ class StreamingTcpClient[EventT]:
         Must be implemented by subclasses, which should call
         ``_finalize_streaming_loop`` from their own ``finally`` block (after
         draining any subclass-specific pending state, e.g. a command/response
-        future).
+        future). The loop reads the stream that is set when it starts, and
+        stops when it is no longer the current reader (see
+        ``_is_current_reader``).
         """
         raise NotImplementedError
 
-    async def _finalize_streaming_loop(self) -> None:
-        """Tear down connection/dispatcher state after the reader loop exits."""
-        self._reader_active = False
-        # On unexpected disconnect, explicitly close transport and clear
-        # stream objects to avoid stale writer/reader references.
-        if not self._stop_streaming_requested:
-            writer = self._writer
-            self._writer = None
-            self._reader = None
+    def _mark_connection_lost(self) -> None:
+        """Mark the connection as lost when the calling task is the current reader."""
+        if self._is_current_reader():
             self._connected = False
-            if writer is not None:
+
+    def _is_current_reader(self) -> bool:
+        """Return True when the calling task is the current reader task.
+
+        The state of the connection, the dispatcher and a pending command
+        belongs to the current reader. A reader that is not current must not
+        change it.
+        """
+        return self._streaming_task is asyncio.current_task()
+
+    async def _finalize_streaming_loop(self) -> None:
+        """Tear down connection/dispatcher state after the reader loop exits.
+
+        Does nothing when the calling task is not the current reader task.
+        """
+        if not self._is_current_reader():
+            return
+        self._reader_active = False
+        try:
+            # On unexpected disconnect, explicitly close transport and clear
+            # stream objects to avoid stale writer/reader references.
+            if not self._stop_streaming_requested:
+                writer = self._writer
+                self._writer = None
+                self._reader = None
+                self._connected = False
+                # Unexpected reader loop exit should tear down dispatcher + queue
+                # because stop_streaming() is not called on this path. The state
+                # is cleared before the first wait, so a cancel cannot skip it.
+                dispatcher_task = self._dispatcher_task
+                self._dispatcher_task = None
+                request_cancel(dispatcher_task)
+                self._clear_event_queue()
+                if writer is not None:
+                    await _close_writer(writer)
+                await cancel_and_wait(dispatcher_task)
+        finally:
+            # Mark reader task as not running.
+            self._streaming_task = None
+
+            # Notify the caller that the connection was lost.
+            if not self._stop_streaming_requested and self._disconnect_callback is not None:
                 try:
-                    writer.close()
-                    await writer.wait_closed()
+                    self._disconnect_callback()
                 except Exception:
-                    _LOGGER.debug("Error closing writer after streaming disconnect", exc_info=True)
-
-            # Unexpected reader loop exit should tear down dispatcher + queue
-            # because stop_streaming() is not called on this path.
-            await self._cancel_task(self._dispatcher_task)
-            self._dispatcher_task = None
-            self._clear_event_queue()
-
-        # Mark reader task as not running.
-        self._streaming_task = None
-
-        # Notify the caller that the connection was lost.
-        if not self._stop_streaming_requested and self._disconnect_callback is not None:
-            try:
-                self._disconnect_callback()
-            except Exception:
-                _LOGGER.exception("Error in disconnect callback")
+                    _LOGGER.exception("Error in disconnect callback")

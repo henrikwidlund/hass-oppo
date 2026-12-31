@@ -7,15 +7,30 @@ import contextlib
 from enum import StrEnum
 import logging
 import socket
-from typing import NamedTuple, override
+from typing import Literal, NamedTuple, override
 
+from .const import COMMAND_INTERVAL, DEFAULT_PORT, DEFAULT_TIMEOUT
+from .parse_util import parse_ascii_int
 from .streaming_client import ConnectResult, StreamingTcpClient
 
 _LOGGER = logging.getLogger(__name__)
 
-DEFAULT_PORT = 23
-DEFAULT_TIMEOUT = 3.0
-COMMAND_INTERVAL = 0.1  # 100ms between commands (rate limiting)
+# Highest volume in a reply or update, for example "OK 100" or "@UVL 095".
+# The volume level is volume / 100 and must be in 0..1.
+_MAX_VOLUME = 100
+_FRAME_TOO_LONG_WARNING = "Frame from %s is longer than the buffer limit, dropping the connection"
+
+# Commands, besides queries (Q...), that are sent once more after "@ER OVERTIME".
+# The protocol says OVERTIME is normal from a mechanical delay, so the player
+# may still do the command. These commands have a fixed result, so a second
+# send does no harm. Toggles and keys whose result depends on the state (for
+# example EJT, POW, MUT, PAU, STP, DIM, PUR, ZOM, OSD, AUD, SUB) are not sent
+# again: a second send could undo the first one.
+_RESEND_ON_OVERTIME = frozenset(
+    {"PON", "POF", "PLA", "SVM", "SHD", "SZM", "SVL", "SRP", "SRH", "SSH", "SOP", "STC", "SHR", "SIS"}
+)
+# Shortest wait in seconds before a command is sent again after "@ER OVERTIME".
+_OVERTIME_RETRY_DELAY = 0.05
 
 
 class SetReply[T](NamedTuple):
@@ -175,20 +190,98 @@ _HDR_RESPONSE_TO_VALUE: dict[str, str] = {
 }
 
 
+_UPL_VALUE_TO_STATUS: dict[str, str] = {
+    "DISC": "no_disc",
+    "LOAD": "loading",
+    "OPEN": "open",
+    "CLOS": "close",
+    "PLAY": "play",
+    "PAUS": "pause",
+    "STOP": "stop",
+    "HOME": "home_menu",
+    "MCTR": "media_center",
+    "SCSV": "screen_saver",
+    "MENU": "disc_menu",
+}
+
+_UDT_VALUE_TO_DISC_TYPE: dict[str, str] = {
+    "UHBD": DiscType.ULTRA_HD_BLURAY.value,
+    "BDMV": DiscType.BLURAY_MOVIE.value,
+    "DVDV": DiscType.DVD_VIDEO.value,
+    "DVDA": DiscType.DVD_AUDIO.value,
+    "SACD": DiscType.SACD.value,
+    "CDDA": DiscType.CD_AUDIO.value,
+    "DATA": DiscType.DATA_DISC.value,
+    "UNKW": DiscType.UNKNOWN_DISC.value,
+}
+
+
 def enable_tcp_keepalive(raw_sock: socket.socket) -> None:
     """Enable TCP keepalive so a dead connection is detected without waiting for a write.
 
-    Idle/interval/count tuning is Linux-only; other platforms fall back to the OS
-    keepalive defaults (typically hours), which still beats no keepalive at all.
+    Sets the idle time, interval and probe count only when the ``socket``
+    module has ``TCP_KEEPIDLE``, ``TCP_KEEPINTVL`` and ``TCP_KEEPCNT``;
+    otherwise the OS keepalive defaults apply. Errors from ``setsockopt`` are
+    ignored, so the connection works without keepalive.
     """
-    raw_sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    with contextlib.suppress(OSError):
+        raw_sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
     keepidle = getattr(socket, "TCP_KEEPIDLE", None)
     keepintvl = getattr(socket, "TCP_KEEPINTVL", None)
     keepcnt = getattr(socket, "TCP_KEEPCNT", None)
     if isinstance(keepidle, int) and isinstance(keepintvl, int) and isinstance(keepcnt, int):
-        raw_sock.setsockopt(socket.IPPROTO_TCP, keepidle, 30)
-        raw_sock.setsockopt(socket.IPPROTO_TCP, keepintvl, 10)
-        raw_sock.setsockopt(socket.IPPROTO_TCP, keepcnt, 3)
+        with contextlib.suppress(OSError):
+            raw_sock.setsockopt(socket.IPPROTO_TCP, keepidle, 30)
+            raw_sock.setsockopt(socket.IPPROTO_TCP, keepintvl, 10)
+            raw_sock.setsockopt(socket.IPPROTO_TCP, keepcnt, 3)
+
+
+def set_socket_options(raw_sock: socket.socket) -> None:
+    """Turn off Nagle's algorithm so commands go out at once, and enable TCP keepalive.
+
+    Errors from ``setsockopt`` are ignored, so the connection works without
+    these options.
+    """
+    with contextlib.suppress(OSError):
+        raw_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    enable_tcp_keepalive(raw_sock)
+
+
+def _can_resend_on_overtime(code: str) -> bool:
+    """Return True when the command with ``code`` may be sent again after "@ER OVERTIME"."""
+    return code.startswith("Q") or code in _RESEND_ON_OVERTIME
+
+
+def _is_play_pause_alternate_ack(expected_code: str, actual_code: str, payload: str) -> bool:
+    """Some players acknowledge PAU resume as PLA OK PLAY."""
+    return expected_code == "PAU" and actual_code == "PLA" and payload == "OK PLAY"
+
+
+def match_reply(frame: str, expected_code: str) -> str | Literal[False] | None:
+    """Match one received frame against the command that waits for a reply.
+
+    ``frame`` is one frame without the CR and without outer whitespace.
+    ``expected_code`` is the upper-case 3-letter code of the sent command.
+
+    Returns the reply as ``@OK ...`` or ``@ER ...`` when the frame answers the
+    command. A reply without a command code (verbose mode 0) always matches,
+    because nothing in it tells which command it answers. Returns False for a
+    reply that carries another command code. Returns None when the frame is
+    not a reply: a status update (``@U..``) or an unknown frame.
+    """
+    if frame.startswith(("@OK", "@ER")) and (len(frame) == 3 or frame[3] == " "):
+        return frame
+    if frame.startswith(("OK", "ER")) and (len(frame) == 2 or frame[2] == " "):
+        return "@" + frame
+    if len(frame) < 7 or frame[0] != "@" or frame[4] != " " or frame[1] in "Uu":
+        return None
+    payload = frame[5:]
+    if not payload.startswith(("OK", "ER")) or (len(payload) > 2 and payload[2] != " "):
+        return None
+    actual_code = frame[1:4].upper()
+    if actual_code == expected_code or _is_play_pause_alternate_ack(expected_code, actual_code, payload):
+        return "@" + payload
+    return False
 
 
 _QRP_REPLY_TO_REPEAT_MODE: dict[str, RepeatMode] = {
@@ -234,36 +327,46 @@ class OppoClient(StreamingTcpClient[tuple[str, str]]):
         self._use_remote_framing = use_remote_framing
         self._last_command_time: float = 0.0
         self._pending_response: asyncio.Future[str | None] | None = None
-        self._pending_command: str | None = None
+        # Code of the command whose reply the streaming reader waits for.
+        self._pending_code: str | None = None
         self._control_count = 0
+        # True after a failed connect was logged as a warning; reset by a good connect.
+        self._connect_failure_logged = False
 
     @override
     async def _open_connection(self) -> bool:
         """Connect to the Oppo player."""
         try:
             self._reader, self._writer = await self._do_connect()
-            # Disable Nagle's algorithm for immediate command delivery
             raw_sock = self._writer.get_extra_info("socket")
             if raw_sock is not None:
-                raw_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                enable_tcp_keepalive(raw_sock)
+                set_socket_options(raw_sock)
             self._connected = True
+            self._connect_failure_logged = False
             _LOGGER.debug("Connected to Oppo player at %s:%s", self._host, self._port)
-        except OSError:
-            _LOGGER.exception(
-                "Failed to connect to Oppo player at %s:%s",
-                self._host,
-                self._port,
-            )
-            # If the writer was created before the failure (e.g. setsockopt
-            # raised), close it so we don't leak a half-open transport.
+        except OSError as err:
+            # Warn once per outage; the retries until the next good connect log at debug.
+            if self._connect_failure_logged:
+                _LOGGER.debug("Failed to connect to Oppo player at %s:%s", self._host, self._port, exc_info=True)
+            else:
+                self._connect_failure_logged = True
+                _LOGGER.warning(
+                    "Failed to connect to Oppo player at %s:%s: %s: %s",
+                    self._host,
+                    self._port,
+                    type(err).__name__,
+                    # A bare TimeoutError has no text.
+                    str(err) or "no details",
+                )
+            # Clear the connection state. A writer that is still set is
+            # closed, so no transport leaks.
             await self._teardown_connection()
             return False
         else:
             return True
 
     async def _do_connect(self) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
-        """Attempt TCP connection with one retry on socket error."""
+        """Attempt a TCP connection, with one retry after any OSError, a timeout included."""
         try:
             return await asyncio.wait_for(
                 asyncio.open_connection(self._host, self._port),
@@ -282,13 +385,7 @@ class OppoClient(StreamingTcpClient[tuple[str, str]]):
     async def disconnect(self) -> None:
         """Disconnect from the Oppo player."""
         # Clear pending command/response state on explicit disconnect.
-        pending = self._pending_response
-        self._pending_response = None
-        self._pending_command = None
-        if pending is not None and not pending.done():
-            with contextlib.suppress(asyncio.InvalidStateError):
-                pending.set_result(None)
-
+        self._end_pending_response()
         await super().disconnect()
 
     @property
@@ -313,13 +410,22 @@ class OppoClient(StreamingTcpClient[tuple[str, str]]):
             try:
                 response = await self._send_command_core(command)
 
-                # Retry once on OVERTIME error (player was busy)
-                if response == "@ER OVERTIME":
-                    await asyncio.sleep(0.05)
+                # Retry once on OVERTIME error (player was busy), only for
+                # commands that are safe to send twice.
+                if response == "@ER OVERTIME" and _can_resend_on_overtime(self._command_code(command)):
+                    elapsed = asyncio.get_running_loop().time() - self._last_command_time
+                    await asyncio.sleep(max(_OVERTIME_RETRY_DELAY, COMMAND_INTERVAL - elapsed))
                     response = await self._send_command_core(command)
 
-            except OSError:
-                _LOGGER.exception("Error sending command %s", command)
+            except OSError as err:
+                # Debug only: the caller warns about the failed command.
+                _LOGGER.debug(
+                    "Error sending command %s to Oppo player at %s: %s: %s",
+                    command,
+                    self._host,
+                    type(err).__name__,
+                    str(err) or "no details",
+                )
                 await self._drop_connection()
                 return None
 
@@ -331,6 +437,7 @@ class OppoClient(StreamingTcpClient[tuple[str, str]]):
             self._connected = False
             return None
 
+        code = self._command_code(command)
         # Register pending command response before writing to avoid races with
         # fast replies being consumed by the streaming loop.
         use_streaming_response = self.streaming
@@ -339,18 +446,20 @@ class OppoClient(StreamingTcpClient[tuple[str, str]]):
             loop = asyncio.get_running_loop()
             pending_response = loop.create_future()
             self._pending_response = pending_response
-            self._pending_command = command
+            self._pending_code = code
 
         cmd_bytes = self._frame_command(command)
         try:
             self._writer.write(cmd_bytes)
             await self._writer.drain()
             self._last_command_time = asyncio.get_running_loop().time()
-        except BaseException:
+        except BaseException as err:
             if self._pending_response is pending_response:
                 self._pending_response = None
-            if self._pending_command == command:
-                self._pending_command = None
+                self._pending_code = None
+            if not use_streaming_response and isinstance(err, asyncio.CancelledError):
+                # The command may be sent; its reply would be read as the reply to the next command.
+                self._close_connection_now()
             raise
 
         # If streaming loop is active, use a future that it will complete
@@ -358,44 +467,59 @@ class OppoClient(StreamingTcpClient[tuple[str, str]]):
             try:
                 return await asyncio.wait_for(pending_response, timeout=DEFAULT_TIMEOUT)
             except TimeoutError:
+                # A late reply with a command code is dropped by the code check
+                # only while another command waits; with no command waiting it
+                # becomes an "unknown" event. A late reply with the same code
+                # answers the next command with that code. A late reply
+                # without a code (verbose mode 0) can still answer the next
+                # command; see match_reply.
                 _LOGGER.debug("Command %s timed out waiting for response", command)
                 return None
             finally:
                 if self._pending_response is pending_response:
                     self._pending_response = None
-                if self._pending_command == command:
-                    self._pending_command = None
+                    self._pending_code = None
 
         # No streaming loop - read directly
-        return await asyncio.wait_for(
-            self._read_response(),
-            timeout=DEFAULT_TIMEOUT,
-        )
+        try:
+            return await asyncio.wait_for(self._read_response(code), timeout=DEFAULT_TIMEOUT)
+        except TimeoutError:
+            _LOGGER.debug("Command %s timed out waiting for response", command)
+            # A late reply would stay in the buffer and be read as the reply to the next command.
+            await self._drop_connection()
+            return None
+        except asyncio.CancelledError:
+            # Same reason as for a timeout; closes without waiting, so the cancel is not delayed.
+            self._close_connection_now()
+            raise
 
-    async def _read_response(self) -> str | None:
-        """Read a response from the player."""
-        if not self._reader:
+    async def _read_response(self, expected_code: str) -> str | None:
+        """Read frames until the reply to the command with ``expected_code`` comes.
+
+        Skips status updates, replies to other commands and unknown frames.
+        Tears down the connection and returns None when the stream ends or
+        fails, or when a frame is longer than the stream buffer limit.
+        """
+        reader = self._reader
+        if reader is None:
             return None
 
         try:
-            data = await self._reader.readuntil(b"\r")
-            response = data.decode("latin-1").strip()
-            _LOGGER.debug("Received response: %s", response)
-
-            # Handle streaming format: @CMD OK/ER ...
-            if len(response) > 5 and response[0] == "@" and response[4] == " ":
-                payload = response[5:]
-                if payload.startswith(("OK", "ER")) and (len(payload) == 2 or payload[2] == " "):
-                    return "@" + payload
-
-            # Handle legacy responses without '@' prefix (e.g. "OK CLOSE")
-            if response.startswith(("OK", "ER")) and (len(response) == 2 or response[2] == " "):
-                return "@" + response
+            while True:
+                data = await reader.readuntil(b"\r")
+                frame = data.decode("latin-1").strip()
+                reply = match_reply(frame, expected_code)
+                if isinstance(reply, str):
+                    _LOGGER.debug("Received response: %s", frame)
+                    return reply
+                if frame:
+                    _LOGGER.debug("Skipping frame while waiting for %s: %s", expected_code, frame)
+        except asyncio.LimitOverrunError:
+            _LOGGER.warning(_FRAME_TOO_LONG_WARNING, self._host)
         except asyncio.IncompleteReadError, OSError:
-            await self._teardown_connection()
-            return None
-        else:
-            return response
+            _LOGGER.debug("Connection lost while waiting for %s", expected_code, exc_info=True)
+        await self._teardown_connection()
+        return None
 
     @staticmethod
     def _parse_ok_response(response: str | None) -> str | None:
@@ -464,36 +588,22 @@ class OppoClient(StreamingTcpClient[tuple[str, str]]):
     async def volume_up(self) -> int | None:
         """Increase volume."""
         response = self._parse_ok_response(await self._send_command("VUP"))
-        if response is not None:
-            try:
-                return int(response)
-            except ValueError:
-                pass
-        return None
+        return None if response is None else parse_ascii_int(response, _MAX_VOLUME)
 
     async def volume_down(self) -> int | None:
         """Decrease volume."""
         response = self._parse_ok_response(await self._send_command("VDN"))
-        if response is not None:
-            try:
-                return int(response)
-            except ValueError:
-                pass
-        return None
+        return None if response is None else parse_ascii_int(response, _MAX_VOLUME)
 
     async def set_volume(self, volume: int) -> SetReply[int]:
         """Set volume (0-100). The value is the new level, or None on an error reply or a reply without a number."""
-        volume = max(0, min(100, volume))
+        volume = max(0, min(_MAX_VOLUME, volume))
         raw = await self._send_command(f"SVL {volume}")
         if raw is None:
             return SetReply(answered=False, value=None)
         response = self._parse_ok_response(raw)
-        if response is not None:
-            try:
-                return SetReply(answered=True, value=int(response))
-            except ValueError:
-                pass
-        return SetReply(answered=True, value=None)
+        value = None if response is None else parse_ascii_int(response, _MAX_VOLUME)
+        return SetReply(answered=True, value=value)
 
     async def mute_toggle(self) -> bool | None:
         """Toggle mute. Returns True if muted, False if unmuted, None on error."""
@@ -640,10 +750,7 @@ class OppoClient(StreamingTcpClient[tuple[str, str]]):
             return None, False
         if response == "MUTE":
             return None, True
-        try:
-            return int(response), False
-        except ValueError:
-            return None, False
+        return parse_ascii_int(response, _MAX_VOLUME), False
 
     async def query_disc_type(self) -> DiscType:
         """Query disc type."""
@@ -749,8 +856,8 @@ class OppoClient(StreamingTcpClient[tuple[str, str]]):
     #
     # start_streaming/stop_streaming/_enqueue_streaming_event/
     # _dispatch_streaming_events are inherited from StreamingTcpClient; only
-    # the reader loop below (parsing this protocol's own frame format) is
-    # specific to Oppo.
+    # the reader loop below (parsing this protocol's own frame format) and the
+    # pending-reply hooks after it are specific to Oppo.
     #
     # The caller is responsible for enabling verbose mode (``SVM 3``)
     # separately when the player is known to be on - sending it to a powered
@@ -760,15 +867,23 @@ class OppoClient(StreamingTcpClient[tuple[str, str]]):
     @override
     async def _streaming_loop(self) -> None:
         """Background loop reading streaming events from the player."""
+        # The stream of the connection this reader started on.
+        reader = self._reader
         try:
-            while self._connected and self._reader:
+            while reader is not None and self._connected:
                 try:
-                    data = await self._reader.readuntil(b"\r")
+                    data = await reader.readuntil(b"\r")
                 except asyncio.CancelledError:
                     raise
+                except asyncio.LimitOverrunError:
+                    _LOGGER.warning(_FRAME_TOO_LONG_WARNING, self._host)
+                    self._mark_connection_lost()
+                    break
                 except asyncio.IncompleteReadError, OSError:
                     _LOGGER.debug("Streaming connection lost")
-                    self._connected = False
+                    self._mark_connection_lost()
+                    break
+                if not self._is_current_reader():
                     break
 
                 # Per-frame parse errors must not tear down the socket - they
@@ -789,12 +904,24 @@ class OppoClient(StreamingTcpClient[tuple[str, str]]):
                 except Exception:
                     _LOGGER.exception("Error parsing streaming frame")
         finally:
-            # Complete any pending command response with None
-            if self._pending_response and not self._pending_response.done():
-                with contextlib.suppress(asyncio.InvalidStateError):
-                    self._pending_response.set_result(None)
-            self._pending_command = None
+            # A pending command of a newer reader is left alone.
+            if self._is_current_reader():
+                self._end_pending_response()
             await self._finalize_streaming_loop()
+
+    def _end_pending_response(self) -> None:
+        """Clear the pending command reply and complete it with None, so the command ends at once."""
+        pending = self._pending_response
+        self._pending_response = None
+        self._pending_code = None
+        if pending is not None and not pending.done():
+            with contextlib.suppress(asyncio.InvalidStateError):
+                pending.set_result(None)
+
+    @override
+    def _clear_unstarted_reader_state(self) -> None:
+        """End a command that waits for a reply from the reader that never ran."""
+        self._end_pending_response()
 
     def _try_complete_pending_response(self, frame: str) -> bool:
         """Handle a frame through command-response dispatch.
@@ -805,50 +932,20 @@ class OppoClient(StreamingTcpClient[tuple[str, str]]):
         and should be processed by streaming-event parsing.
         """
         pending = self._pending_response
-        if pending is None or pending.done():
+        # _pending_code is set and cleared together with _pending_response.
+        expected_code = self._pending_code
+        if pending is None or pending.done() or expected_code is None:
             return False
 
-        # Direct @OK/@ER response (no command code available)
-        if frame.startswith(("@OK", "@ER")) and (len(frame) == 3 or frame[3] == " "):
-            with contextlib.suppress(asyncio.InvalidStateError):
-                pending.set_result(frame)
+        reply = match_reply(frame, expected_code)
+        if reply is None:
+            return False
+        if reply is False:
+            _LOGGER.debug("Skipping frame while waiting for %s: %s", expected_code, frame)
             return True
-
-        # Legacy response without '@' prefix
-        if frame.startswith(("OK", "ER")) and (len(frame) == 2 or frame[2] == " "):
-            with contextlib.suppress(asyncio.InvalidStateError):
-                pending.set_result("@" + frame)
-            return True
-
-        # Streaming format command response: @CMD OK/ER ...
-        if len(frame) > 5 and frame[0] == "@" and frame[4] == " ":
-            payload = frame[5:]
-            if payload.startswith(("OK", "ER")) and (len(payload) == 2 or payload[2] == " "):
-                expected_raw = self._pending_command
-                if not expected_raw:
-                    # Still consume command-response-shaped frames.
-                    return True
-
-                expected_code = self._command_code(expected_raw)
-                actual_code = frame[1:4].upper()
-
-                if actual_code == expected_code or self._is_play_pause_alternate_ack(
-                    expected_code,
-                    actual_code,
-                    payload,
-                ):
-                    with contextlib.suppress(asyncio.InvalidStateError):
-                        pending.set_result("@" + payload)
-                    return True
-
-                _LOGGER.warning(
-                    "Ignoring mismatched command response while waiting for %s: %s",
-                    expected_code,
-                    frame,
-                )
-                return True
-
-        return False
+        with contextlib.suppress(asyncio.InvalidStateError):
+            pending.set_result(reply)
+        return True
 
     def _parse_streaming_frame(self, frame: str) -> tuple[str, str] | None:
         """Parse a streaming frame into an event tuple.
@@ -873,10 +970,12 @@ class OppoClient(StreamingTcpClient[tuple[str, str]]):
         if code == "UVL":
             if value == "MUT":
                 return "volume", "mute"
-            try:
-                return "volume", str(int(value))
-            except ValueError:
-                return "volume", value
+            # "095" gives "95". Text that is not a volume in 0..100 is an
+            # unknown event, so it is never read as a volume level.
+            level = parse_ascii_int(value, _MAX_VOLUME)
+            if level is None:
+                return "unknown", f"{code} {value}"
+            return "volume", str(level)
 
         if code == "UDT":
             disc_type = self._parse_streaming_disc_type(value)
@@ -908,21 +1007,9 @@ class OppoClient(StreamingTcpClient[tuple[str, str]]):
     @staticmethod
     def _parse_streaming_playback(value: str) -> str:
         """Parse a streaming playback status update value."""
-        status_map = {
-            "DISC": "no_disc",
-            "LOAD": "loading",
-            "OPEN": "open",
-            "CLOS": "close",
-            "PLAY": "play",
-            "PAUS": "pause",
-            "STOP": "stop",
-            "HOME": "home_menu",
-            "MCTR": "media_center",
-            "SCSV": "screen_saver",
-            "MENU": "disc_menu",
-        }
-        if value in status_map:
-            return status_map[value]
+        status = _UPL_VALUE_TO_STATUS.get(value)
+        if status is not None:
+            return status
         if value.startswith("FFW"):
             return "fast_forward"
         if value.startswith(("FRV", "FRE")):
@@ -938,17 +1025,7 @@ class OppoClient(StreamingTcpClient[tuple[str, str]]):
     @staticmethod
     def _parse_streaming_disc_type(value: str) -> str:
         """Parse a streaming disc type update value (4-char codes)."""
-        disc_type_map = {
-            "UHBD": DiscType.ULTRA_HD_BLURAY.value,
-            "BDMV": DiscType.BLURAY_MOVIE.value,
-            "DVDV": DiscType.DVD_VIDEO.value,
-            "DVDA": DiscType.DVD_AUDIO.value,
-            "SACD": DiscType.SACD.value,
-            "CDDA": DiscType.CD_AUDIO.value,
-            "DATA": DiscType.DATA_DISC.value,
-            "UNKW": DiscType.UNKNOWN_DISC.value,
-        }
-        return disc_type_map.get(value, DiscType.UNKNOWN.value)
+        return _UDT_VALUE_TO_DISC_TYPE.get(value, DiscType.UNKNOWN.value)
 
     @staticmethod
     def _parse_time(response: str | None) -> int | None:
@@ -958,13 +1035,12 @@ class OppoClient(StreamingTcpClient[tuple[str, str]]):
         parts = response.split(":")
         if len(parts) != 3:
             return None
-        try:
-            hours = int(parts[0])
-            minutes = int(parts[1])
-            seconds = int(parts[2])
-            return hours * 3600 + minutes * 60 + seconds
-        except ValueError:
+        hours = parse_ascii_int(parts[0], 99)
+        minutes = parse_ascii_int(parts[1], 59)
+        seconds = parse_ascii_int(parts[2], 59)
+        if hours is None or minutes is None or seconds is None:
             return None
+        return hours * 3600 + minutes * 60 + seconds
 
     def _frame_command(self, command: str) -> bytes:
         """Frame a bare command code for the wire.
@@ -980,8 +1056,3 @@ class OppoClient(StreamingTcpClient[tuple[str, str]]):
     def _command_code(command: str) -> str:
         """Extract command code from 'CMD' or 'CMD args'."""
         return command.split(" ", 1)[0].strip().upper()
-
-    @staticmethod
-    def _is_play_pause_alternate_ack(expected_code: str, actual_code: str, payload: str) -> bool:
-        """Some players acknowledge PAU resume as PLA OK PLAY."""
-        return expected_code == "PAU" and actual_code == "PLA" and payload == "OK PLAY"

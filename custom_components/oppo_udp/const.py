@@ -13,6 +13,8 @@ MAGNETAR_PORT = 8102
 PORT_BDP83 = 19999
 PORT_BDP9X_10X = 48360
 DEFAULT_TIMEOUT = 3.0
+# Minimum time in seconds between two commands of one client, also across reconnects.
+COMMAND_INTERVAL = 0.1
 
 # Models
 MODEL_BDP83 = "BDP-83"
