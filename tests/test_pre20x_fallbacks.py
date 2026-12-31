@@ -533,9 +533,13 @@ class FakeArtwork:
         """Record a reset."""
         self.calls.append("reset")
 
-    def schedule(self, artist: str | None, album: str | None, track: str | None) -> None:
+    def clear(self) -> None:
+        """Record a clear."""
+        self.calls.append("clear")
+
+    def schedule(self, artist: str | None, album: str | None, track: str | None, *, clear_without_key: bool) -> None:
         """Record a fetch."""
-        del artist, album, track
+        del artist, album, track, clear_without_key
         self.calls.append("schedule")
 
 

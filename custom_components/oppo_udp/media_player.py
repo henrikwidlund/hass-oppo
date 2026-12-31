@@ -26,7 +26,7 @@ from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.restore_state import RestoreEntity
 from homeassistant.util import dt as dt_util
 
-from .artwork import AlbumArtworkService
+from .artwork import async_get_artwork_service
 from .const import (
     ARC_HDMI_OUT,
     ARC_HDMI_OUT_1,
@@ -99,6 +99,8 @@ if TYPE_CHECKING:
     from homeassistant.config_entries import ConfigEntry
     from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
+    from .artwork import AlbumArtworkService
+
 
 @dataclass
 class _Snapshot:
@@ -159,6 +161,9 @@ _QIS_REPLY_TO_SOURCE_NAME: dict[str, str] = {
 _ACTIVE_PLAYBACK = frozenset({PlaybackStatus.PLAY, PlaybackStatus.PAUSE})
 
 _AUDIO_DISC_TYPES = frozenset({"cdda", "hdcd", "sacd", "dvd-audio"})
+# Disc types that do not say which disc is in the player, for example after
+# a failed QDT.
+_UNKNOWN_DISC_TYPES: frozenset[str | None] = frozenset({None, "unknown", "unknown-disc"})
 
 # Only the UDP-20X players expose the aspect-ratio, 3D, HDR and track-metadata
 # queries (QAR/Q3D/QHS/QTN/QTA/QTP).
@@ -296,18 +301,28 @@ class _ArtworkFetcher:
         self._last_key: tuple[str | None, ...] = ()
         self.image_url: str | None = None
 
-    def schedule(self, artist: str | None, album: str | None, track: str | None) -> None:
-        """Kick off a fetch if the artist/album/track key changed."""
+    def schedule(self, artist: str | None, album: str | None, track: str | None, *, clear_without_key: bool) -> None:
+        """Start a fetch if the artist/album/track key changed.
+
+        Without an artist, or without both album and track, no cover can be
+        found. Then the image is cleared when ``clear_without_key`` is True,
+        and kept otherwise, for a player that can report a track before its
+        metadata.
+        """
         if not artist or (not album and not track):
+            if clear_without_key:
+                self.clear()
             return
         key: tuple[str | None, ...] = (artist, album) if album else (artist, None, track)
         if key == self._last_key:
             return
         self._last_key = key
         self.cancel()
-        task = self._hass.async_create_task(
+        # A lookup waits for the MusicBrainz rate limit and can take long, so
+        # Home Assistant must not wait for it, for example at startup.
+        task = self._hass.async_create_background_task(
             self._fetch(artist, album, track),
-            name=f"oppo_udp_artwork[{self._host}]",
+            f"oppo_udp_artwork[{self._host}]",
         )
         task.add_done_callback(self._handle_done)
         self._task = task
@@ -324,6 +339,13 @@ class _ArtworkFetcher:
         self.cancel()
         self._last_key = ()
         self.image_url = None
+
+    def clear(self) -> None:
+        """Run ``reset`` and write the state when an image was shown."""
+        shown = self.image_url is not None
+        self.reset()
+        if shown:
+            self._on_update()
 
     async def close(self) -> None:
         """Cancel any in-flight fetch, clear the image and wait until the fetch ends."""
@@ -347,9 +369,19 @@ class _ArtworkFetcher:
             url = await self._service.get_cover_url(artist, album, track)
         except Exception:
             _LOGGER.debug("Error fetching artwork", exc_info=True)
+            self._last_key = ()
+            return
+        self._task = None
+        if url is None:
+            # Ask the service again at the next track change of the same
+            # album. Its cache answers a no-match without a request, and an
+            # error is retried after the short error cache time.
+            self._last_key = ()
+        # A cache hit can end the fetch inside ``schedule``, while the caller
+        # still changes the entity state. Write only when the image changed.
+        if url == self.image_url:
             return
         self.image_url = url
-        self._task = None
         self._on_update()
 
 
@@ -674,10 +706,10 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
             reconnect=self._connect_and_stream,
             task_name=f"oppo_udp_reconnect[{self._client.host}]",
         )
-        if self._supports_full_metadata or self._supports_http_metadata:
-            self._artwork = _ArtworkFetcher(
-                self.hass, AlbumArtworkService(self.hass), self._client.host, self.async_write_ha_state
-            )
+        if (self._supports_full_metadata or self._supports_http_metadata) and (
+            artwork_service := async_get_artwork_service(self.hass)
+        ) is not None:
+            self._artwork = _ArtworkFetcher(self.hass, artwork_service, self._client.host, self.async_write_ha_state)
         self._reconnect_scheduler.run_now()
 
     @override
@@ -758,6 +790,9 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
         except Exception:
             _LOGGER.debug("Error fetching initial state", exc_info=True)
         self.async_write_ha_state()
+        # A polled rebuild with no change does not schedule a fetch, so a
+        # pre-20X player gets its first cover here.
+        self._schedule_artwork_fetch()
 
     async def _build_snapshot(self) -> _Snapshot:
         """Build a fresh snapshot by querying the player.
@@ -1165,13 +1200,21 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
                 _LOGGER.debug("Verbose-mode task raised for host %s", self._client.host, exc_info=exc)
 
     def _schedule_artwork_fetch(self) -> None:
-        """Kick off an artwork fetch if the track changed and model supports it."""
+        """Start an artwork fetch if the track changed and the model supports it.
+
+        A known disc type that is not an audio disc clears the image. An
+        unknown disc type, for example after a failed QDT, keeps it. A track
+        without metadata keeps it too: a rebuild at the start of a CD track
+        can read the track before its metadata.
+        """
         if self._artwork is None:
             return
         snap = self._snapshot
         if snap.disc_type not in _AUDIO_DISC_TYPES:
+            if snap.disc_type not in _UNKNOWN_DISC_TYPES:
+                self._artwork.clear()
             return
-        self._artwork.schedule(snap.media_artist, snap.media_album, snap.media_title)
+        self._artwork.schedule(snap.media_artist, snap.media_album, snap.media_title, clear_without_key=False)
 
     async def _ensure_verbose_mode(self) -> None:
         """Send ``SVM 3`` to enable detailed streaming updates.
@@ -2048,9 +2091,8 @@ class MagnetarMediaPlayer(MediaPlayerEntity, RestoreEntity):  # pyright: ignore[
             reconnect=self._connect_and_stream,
             task_name=f"oppo_udp_reconnect[{self._client.host}]",
         )
-        self._artwork = _ArtworkFetcher(
-            self.hass, AlbumArtworkService(self.hass), self._client.host, self.async_write_ha_state
-        )
+        if (artwork_service := async_get_artwork_service(self.hass)) is not None:
+            self._artwork = _ArtworkFetcher(self.hass, artwork_service, self._client.host, self.async_write_ha_state)
         last_state = await self.async_get_last_state()
         if last_state is not None:
             self._restore_state(last_state)
@@ -2196,10 +2238,17 @@ class MagnetarMediaPlayer(MediaPlayerEntity, RestoreEntity):  # pyright: ignore[
             self._volume_level = event.volume / 100.0
 
     def _schedule_artwork_fetch(self) -> None:
-        """Kick off an artwork fetch if the now-playing track changed."""
-        if self._artwork is None or self._media_content_type != MediaType.MUSIC:
+        """Start an artwork fetch if the now-playing track changed.
+
+        Media that is not music has no album cover, and a track without
+        metadata has no key, so in both cases the image is cleared.
+        """
+        if self._artwork is None:
             return
-        self._artwork.schedule(self._media_artist, self._media_album, self._media_title)
+        if self._media_content_type != MediaType.MUSIC:
+            self._artwork.clear()
+            return
+        self._artwork.schedule(self._media_artist, self._media_album, self._media_title, clear_without_key=True)
 
     @override
     async def async_will_remove_from_hass(self) -> None:
