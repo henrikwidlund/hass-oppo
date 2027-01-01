@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 import logging
 import re
 import time
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 import urllib.parse
 
 import aiohttp
@@ -53,7 +53,7 @@ DATA_ARTWORK: HassKey[_SharedArtwork] = HassKey(f"{DOMAIN}_artwork")
 _LUCENE_SPECIALS = str.maketrans({c: f"\\{c}" for c in r'+-&|!(){}[]^"~*?:\/'})
 
 
-def _lucene_clause(field: str, value: str) -> str | None:
+def _lucene_clause(element: str, value: str) -> str | None:
     """Build a Lucene field clause, handling the Oppo player's trailing * truncation.
 
     Returns None when the value has no letter or digit, for example "*", "-"
@@ -86,14 +86,14 @@ def _lucene_clause(field: str, value: str) -> str | None:
     if not any(c.isalnum() for c in core):
         return None
     if whole_words:
-        return f'{field}:"{core.translate(_LUCENE_SPECIALS)}"'
+        return f'{element}:"{core.translate(_LUCENE_SPECIALS)}"'
     prefix, _, tail = core.rpartition(" ")
     end = len(tail)
     while end and not tail[end - 1].isalnum():
         end -= 1
     if not end:
         # The core has a letter or digit, so the prefix has one.
-        return f'{field}:"{prefix.rstrip().translate(_LUCENE_SPECIALS)}"'
+        return f'{element}:"{prefix.rstrip().translate(_LUCENE_SPECIALS)}"'
     start = end
     while start and tail[start - 1].isalnum():
         start -= 1
@@ -101,8 +101,8 @@ def _lucene_clause(field: str, value: str) -> str | None:
     wildcard = f"{tail[start:end]}*"
     head = f"{prefix} {tail[:start]}".strip()
     if any(c.isalnum() for c in head):
-        return f'{field}:("{head.translate(_LUCENE_SPECIALS)}" AND {wildcard})'
-    return f"{field}:{wildcard}"
+        return f'{element}:("{head.translate(_LUCENE_SPECIALS)}" AND {wildcard})'
+    return f"{element}:{wildcard}"
 
 
 def _strip_artist_prefix(artist: str, album: str) -> str:
@@ -343,7 +343,7 @@ def _search_items(body: object, key: str) -> list[_SearchItem] | None:
         return None
     is_release = key == "releases"
     result: list[_SearchItem] = []
-    for item in cast("list[object]", items):
+    for item in items:
         if (checked := _search_item(item, is_release=is_release)) is None:
             return None
         result.append(checked)
@@ -352,7 +352,7 @@ def _search_items(body: object, key: str) -> list[_SearchItem] | None:
 
 def _as_object(value: object) -> dict[str, object] | None:
     """Return ``value`` as a JSON object, or None when it is not one."""
-    return cast("dict[str, object]", value) if isinstance(value, dict) else None
+    return value if isinstance(value, dict) else None
 
 
 def _search_item(item: object, *, is_release: bool) -> _SearchItem | None:
@@ -383,7 +383,7 @@ def _release_ids(releases: object) -> tuple[str, ...] | None:
     if not isinstance(releases, list):
         return None
     release_ids: list[str] = []
-    for rel in cast("list[object]", releases):
+    for rel in releases:
         fields = _as_object(rel)
         if fields is None or not isinstance(rel_id := fields.get("id"), str):
             return None

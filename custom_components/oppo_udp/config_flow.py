@@ -130,7 +130,7 @@ def _device_identifier(host: str) -> tuple[str, str]:
     It must match the identifier in ``device_info`` of the media player
     entities.
     """
-    return (DOMAIN, host)
+    return DOMAIN, host
 
 
 class OppoUDPConfigFlow(ConfigFlow, domain=DOMAIN):
