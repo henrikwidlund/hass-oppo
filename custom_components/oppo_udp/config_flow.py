@@ -34,6 +34,7 @@ from .oppo_client import OppoClient, PowerState
 from .streaming_client import ConnectResult
 
 if TYPE_CHECKING:
+    from homeassistant.config_entries import ConfigEntry
     from homeassistant.helpers.service_info.ssdp import SsdpServiceInfo
 
 # UPnP modelName -> our model constant, for players discovered via SSDP (see
@@ -209,52 +210,71 @@ class OppoUDPConfigFlow(ConfigFlow, domain=DOMAIN):
 
         if user_input is not None:
             host = _normalize_host(user_input[CONF_HOST])
-            data: dict[str, Any] = {**entry.data, **user_input, CONF_HOST: host, CONF_MODEL: model}
+            user_input = {**user_input, CONF_HOST: host}
             if not host:
                 errors = {CONF_HOST: "invalid_host"}
             else:
-                old_host = str(entry.data.get(CONF_HOST, ""))
-                unique_id = entry.unique_id
-                same_host = host.lower() == _normalize_host(old_host).lower()
+                data: dict[str, Any] = {**entry.data, **user_input, CONF_MODEL: model}
+                unique_id = host.lower()
                 # A new host, or the same host in an older form (for example
                 # an IPv6 literal before its short form was used).
-                new_unique_id = unique_id != host.lower()
+                new_unique_id = entry.unique_id != unique_id
                 if new_unique_id:
-                    unique_id = host.lower()
                     # A discovery flow of the new host does not stop the
                     # reconfigure: the save below aborts it.
                     await self.async_set_unique_id(unique_id, raise_on_progress=False)
                     # Another entry already uses the new host.
                     self._abort_if_unique_id_configured()
                 data[CONF_PORT] = _effective_port(model, data[CONF_PORT])
-                if not same_host or data[CONF_PORT] != entry.data.get(CONF_PORT):
-                    errors = await self._async_validate(data)
-                elif is_magnetar and parse_mac(str(data.get(CONF_MAC, ""))) is None:
-                    # A connection does not check the MAC address, so only its form is checked.
-                    errors = {CONF_MAC: "invalid_mac"}
+                errors = await self._async_check_reconfigure(entry, data, is_magnetar=is_magnetar)
                 # After a failed check, the flow keeps the unique ID of the new
                 # host while the form is open. A discovery of that host aborts
                 # with already_in_progress until the form closes.
                 if not errors:
-                    if new_unique_id:
-                        # The entry takes over the new host, so the other
-                        # flows of that host, for example a discovery, end.
-                        for flow in self._async_in_progress(
-                            include_uninitialized=True, match_context={"unique_id": unique_id}
-                        ):
-                            self.hass.config_entries.flow.async_abort(flow["flow_id"])
-                    if host != old_host:
-                        self._move_device(entry.entry_id, old_host, host)
-                    # A save with no change keeps the running connection.
-                    return self.async_update_reload_and_abort(
-                        entry, unique_id=unique_id, data=data, reload_even_if_entry_is_unchanged=False
-                    )
-            user_input = {**user_input, CONF_HOST: host}
+                    return self._save_reconfigure(entry, data, new_unique_id=new_unique_id)
 
         return self.async_show_form(
             step_id="reconfigure",
             data_schema=self.add_suggested_values_to_schema(schema, user_input or entry.data),
             errors=errors,
+        )
+
+    async def _async_check_reconfigure(
+        self, entry: ConfigEntry, data: dict[str, Any], *, is_magnetar: bool
+    ) -> dict[str, str]:
+        """Check the new data of a reconfigure and return the form errors.
+
+        The connection check runs only when the host or the port differs from
+        the entry. With the same address, only the form of a Magnetar MAC
+        address is checked.
+        """
+        same_host = data[CONF_HOST].lower() == _normalize_host(str(entry.data.get(CONF_HOST, ""))).lower()
+        if not same_host or data[CONF_PORT] != entry.data.get(CONF_PORT):
+            return await self._async_validate(data)
+        if is_magnetar and parse_mac(str(data.get(CONF_MAC, ""))) is None:
+            # A connection does not check the MAC address, so only its form is checked.
+            return {CONF_MAC: "invalid_mac"}
+        return {}
+
+    def _save_reconfigure(self, entry: ConfigEntry, data: dict[str, Any], *, new_unique_id: bool) -> ConfigFlowResult:
+        """Save the checked data of a reconfigure and end the flow.
+
+        ``new_unique_id`` is True when the unique ID of the entry changes to
+        the host in ``data``.
+        """
+        host: str = data[CONF_HOST]
+        old_host = str(entry.data.get(CONF_HOST, ""))
+        unique_id = host.lower()
+        if new_unique_id:
+            # The entry takes over the new host, so the other
+            # flows of that host, for example a discovery, end.
+            for flow in self._async_in_progress(include_uninitialized=True, match_context={"unique_id": unique_id}):
+                self.hass.config_entries.flow.async_abort(flow["flow_id"])
+        if host != old_host:
+            self._move_device(entry.entry_id, old_host, host)
+        # A save with no change keeps the running connection.
+        return self.async_update_reload_and_abort(
+            entry, unique_id=unique_id, data=data, reload_even_if_entry_is_unchanged=False
         )
 
     @override

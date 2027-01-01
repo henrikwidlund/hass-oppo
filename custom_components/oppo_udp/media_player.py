@@ -1141,82 +1141,101 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
     @callback
     def _handle_streaming_event(self, event: tuple[str, str]) -> None:
         """Handle a streaming event from the player."""
-        event_type = event[0]
+        event_type, value = event
 
-        if event_type == "unknown":
-            # A frame that changes no state, for example a late command reply.
-            return
-
-        if event_type == "power":
-            if event[1] == "on":
-                # Reset every field so any leftover from before the power
-                # cycle is gone while the rebuild runs. Write immediately so
-                # the UI reflects ON without waiting for the rebuild to land.
-                self._snapshot = _Snapshot(power_state=PowerState.ON)
-                self._reset_progress_cursor()
-                self.async_write_ha_state()
-                # The player only reliably accepts SVM while on. Catch the case where
-                # it was powered up externally and verbose mode might have been reverted.
-                self._schedule_ensure_verbose_mode()
-                self._schedule_rebuild_snapshot()
-                return
-            self._snapshot = _Snapshot(power_state=PowerState.OFF)
-            self._apply_power_off()
-
-        elif event_type == "playback":
-            if self._apply_playback_event(event[1]):
+        match event_type:
+            case "unknown":
+                # A frame that changes no state, for example a late command reply.
                 return
 
-        elif event_type == "volume":
-            if event[1] == "mute":
-                self._snapshot.is_muted = True
-            else:
-                self._snapshot.is_muted = False
-                # A value outside 0 to 100 keeps the last level.
-                if (level := parse_ascii_int(event[1], 100)) is not None:
-                    self._snapshot.volume_level = level / 100.0
+            case "time_code":
+                self._handle_time_code_event(value)
+                return  # _handle_time_code_event calls async_write_ha_state if needed
 
-        elif event_type == "disc_type":
-            self._snapshot.disc_type = event[1]
-            # Disc change invalidates everything tied to the previous disc:
-            # playback metadata (title/album/artist, audio/subtitle types,
-            # repeat/shuffle/HDR, position/duration) and video pipeline
-            # attributes. Preserve playback_status - its own streaming event
-            # will deliver the new value.
-            self._handle_invalidating_change()
-            return
+            case "power":
+                if self._apply_power_event(value):
+                    return
 
-        elif event_type == "input_source":
-            self._snapshot.current_source = self._map_input_source_response(event[1])
-            # Source change can invalidate the entire playback domain -
-            # same scope as a disc change.
-            self._handle_invalidating_change()
-            return
+            case "playback":
+                if self._apply_playback_event(value):
+                    return
 
-        elif event_type == "audio_type":
-            self._snapshot.audio_type = event[1]
+            case "volume":
+                self._apply_volume_event(value)
 
-        elif event_type == "subtitle_type":
-            self._snapshot.subtitle_type = event[1]
+            case "disc_type":
+                self._snapshot.disc_type = value
+                # Disc change invalidates everything tied to the previous disc:
+                # playback metadata (title/album/artist, audio/subtitle types,
+                # repeat/shuffle/HDR, position/duration) and video pipeline
+                # attributes. Preserve playback_status - its own streaming event
+                # will deliver the new value.
+                self._handle_invalidating_change()
+                return
 
-        elif event_type == "aspect_ratio":
-            self._snapshot.aspect_ratio = event[1].lower()
+            case "input_source":
+                self._snapshot.current_source = self._map_input_source_response(value)
+                # Source change can invalidate the entire playback domain -
+                # same scope as a disc change.
+                self._handle_invalidating_change()
+                return
 
-        elif event_type == "three_d":
-            self._snapshot.three_d = event[1]
+            case "audio_type":
+                self._snapshot.audio_type = value
 
-        elif event_type == "video_resolution":
-            self._snapshot.video_resolution = event[1]
-            # Player can renegotiate HDMI mid-playback (HDR↔SDR, Dolby Vision
-            # fallback). Re-query HDR while a UHD disc is actively playing.
-            if self._is_uhd_active_playback():
-                self._create_task(self._refresh_hdr(), "oppo_udp_refresh_hdr")
+            case "subtitle_type":
+                self._snapshot.subtitle_type = value
 
-        elif event_type == "time_code":
-            self._handle_time_code_event(event[1])
-            return  # _handle_time_code_event calls async_write_ha_state if needed
+            case "aspect_ratio":
+                self._snapshot.aspect_ratio = value.lower()
+
+            case "three_d":
+                self._snapshot.three_d = value
+
+            case "video_resolution":
+                self._snapshot.video_resolution = value
+                # Player can renegotiate HDMI mid-playback (HDR↔SDR, Dolby Vision
+                # fallback). Re-query HDR while a UHD disc is actively playing.
+                if self._is_uhd_active_playback():
+                    self._create_task(self._refresh_hdr(), "oppo_udp_refresh_hdr")
+
+            case _:
+                # Other event types change no field.
+                pass
 
         self.async_write_ha_state()
+
+    def _apply_power_event(self, value: str) -> bool:
+        """Apply a "power" status update.
+
+        Returns True when the state is already written and a rebuild is
+        scheduled, so the caller must not write it again.
+        """
+        if value == "on":
+            # Reset every field so any leftover from before the power
+            # cycle is gone while the rebuild runs. Write immediately so
+            # the UI reflects ON without waiting for the rebuild to land.
+            self._snapshot = _Snapshot(power_state=PowerState.ON)
+            self._reset_progress_cursor()
+            self.async_write_ha_state()
+            # The player only reliably accepts SVM while on. Catch the case where
+            # it was powered up externally and verbose mode might have been reverted.
+            self._schedule_ensure_verbose_mode()
+            self._schedule_rebuild_snapshot()
+            return True
+        self._snapshot = _Snapshot(power_state=PowerState.OFF)
+        self._apply_power_off()
+        return False
+
+    def _apply_volume_event(self, value: str) -> None:
+        """Apply a "volume" status update: "mute" or a level."""
+        if value == "mute":
+            self._snapshot.is_muted = True
+            return
+        self._snapshot.is_muted = False
+        # A value outside 0 to 100 keeps the last level.
+        if (level := parse_ascii_int(value, 100)) is not None:
+            self._snapshot.volume_level = level / 100.0
 
     def _apply_playback_event(self, value: str) -> bool:
         """Apply a "playback" status update.
@@ -1544,49 +1563,16 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
         if new_snapshot.is_muted and new_snapshot.volume_level is None:
             new_snapshot.volume_level = self._snapshot.volume_level
         if polled:
-            # A power-off command, a power status update or a disconnect
-            # replaces the snapshot. Other status updates and command results
-            # change it in place, so the result would overwrite newer values.
+            # Command results and status updates other than power change the
+            # snapshot in place, so the result would overwrite newer values.
             if (
-                self._snapshot is not old_snapshot
-                or self._status_seen != status_seen
+                self._status_seen != status_seen
                 or self._client.control_count != control_count
-                # A failed QPW gives an almost empty snapshot.
-                or new_snapshot.power_state == PowerState.UNKNOWN
+                or not self._keep_polled_result(old_snapshot, new_snapshot)
             ):
                 return
-            # Keep the written position and its time stamp when the new
-            # position matches the one Home Assistant computes, so a playing
-            # or paused player does not change the state at each poll.
-            if (
-                new_snapshot.media_position is not None
-                and new_snapshot.playback_status == old_snapshot.playback_status
-                and _position_is_current(
-                    old_snapshot.media_position,
-                    old_snapshot.media_position_updated_at,
-                    new_snapshot.media_position,
-                    playing=PLAYBACK_TO_STATE.get(new_snapshot.playback_status) == MediaPlayerState.PLAYING,
-                )
-            ):
-                new_snapshot.media_position = old_snapshot.media_position
-                new_snapshot.media_position_updated_at = old_snapshot.media_position_updated_at
-            if new_snapshot == old_snapshot:
-                return
-        elif self._snapshot is not old_snapshot or self._streaming_event_invalidated_rebuild(new_snapshot):
-            # A power update, a power-off command, a disconnect or the read
-            # after a reconnect replaced the snapshot, so the result is older.
+        elif not self._keep_rebuild_result(old_snapshot, new_snapshot, written):
             return
-        elif written:
-            # The rebuild may have queried these values before the writes, so
-            # the written values win, also when a field went back to the value
-            # it had at the start.
-            for name in written:
-                setattr(new_snapshot, name, getattr(old_snapshot, name))
-            # The position, its time stamp and the elapsed time belong
-            # together: when one of them was written, keep all three.
-            if not written.isdisjoint(_POSITION_FIELDS):
-                for name in _POSITION_FIELDS:
-                    setattr(new_snapshot, name, getattr(old_snapshot, name))
         # Atomic swap - any field the rebuild didn't populate falls back to
         # its dataclass default, so no stale value can survive. Kept values:
         # the volume level while muted, for polls the written position that
@@ -1597,6 +1583,58 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
             self._apply_polled_transition(old_snapshot, new_snapshot)
         self.async_write_ha_state()
         self._schedule_artwork_fetch()
+
+    def _keep_polled_result(self, old_snapshot: _Snapshot, new_snapshot: _Snapshot) -> bool:
+        """Return True when the result of a polled rebuild must replace the snapshot.
+
+        Keeps the written position in ``new_snapshot`` when it did not move away.
+        """
+        if (
+            # A power-off command, a power status update or a disconnect
+            # replaces the snapshot.
+            self._snapshot is not old_snapshot
+            # A failed QPW gives an almost empty snapshot.
+            or new_snapshot.power_state == PowerState.UNKNOWN
+        ):
+            return False
+        # Keep the written position and its time stamp when the new
+        # position matches the one Home Assistant computes, so a playing
+        # or paused player does not change the state at each poll.
+        if (
+            new_snapshot.media_position is not None
+            and new_snapshot.playback_status == old_snapshot.playback_status
+            and _position_is_current(
+                old_snapshot.media_position,
+                old_snapshot.media_position_updated_at,
+                new_snapshot.media_position,
+                playing=PLAYBACK_TO_STATE.get(new_snapshot.playback_status) == MediaPlayerState.PLAYING,
+            )
+        ):
+            new_snapshot.media_position = old_snapshot.media_position
+            new_snapshot.media_position_updated_at = old_snapshot.media_position_updated_at
+        return new_snapshot != old_snapshot
+
+    def _keep_rebuild_result(self, old_snapshot: _Snapshot, new_snapshot: _Snapshot, written: AbstractSet[str]) -> bool:
+        """Return True when the result of a rebuild that is not polled must replace the snapshot.
+
+        Copies the fields in ``written``, which were written in place while
+        the rebuild ran, to ``new_snapshot``.
+        """
+        if self._snapshot is not old_snapshot or self._streaming_event_invalidated_rebuild(new_snapshot):
+            # A power update, a power-off command, a disconnect or the read
+            # after a reconnect replaced the snapshot, so the result is older.
+            return False
+        # The rebuild may have queried these values before the writes, so
+        # the written values win, also when a field went back to the value
+        # it had at the start.
+        for name in written:
+            setattr(new_snapshot, name, getattr(old_snapshot, name))
+        # The position, its time stamp and the elapsed time belong
+        # together: when one of them was written, keep all three.
+        if not written.isdisjoint(_POSITION_FIELDS):
+            for name in _POSITION_FIELDS:
+                setattr(new_snapshot, name, getattr(old_snapshot, name))
+        return True
 
     def _apply_power_off(self) -> None:
         """Run the side effects of a power-off.
@@ -1838,31 +1876,48 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
         self._volume_stepping = True
         try:
             async with self._keys_lock:
-                current, muted = await self._client.query_volume()
-                if current is None:
-                    if muted:
-                        self._snapshot.is_muted = True
-                    msg = "Cannot set the volume while muted" if muted else "Cannot read the volume level"
-                    raise HomeAssistantError(msg)
-                self._snapshot.is_muted = False
-                self._snapshot.volume_level = current / 100.0
-                while (goal := self._volume_target) != current:
-                    step_up = goal > current
-                    level = await (self._client.volume_up if step_up else self._client.volume_down)()
-                    if level is None:
-                        msg = "The player did not accept a volume key"
-                        raise HomeAssistantError(msg)
-                    moved = (level > current) if step_up else (level < current)
-                    current = level
-                    self._snapshot.volume_level = current / 100.0
-                    # Stop when the level did not move toward the goal or moved
-                    # past it, unless a new target came in meanwhile.
-                    if goal == self._volume_target and (not moved or (current > goal if step_up else current < goal)):
-                        break
+                await self._run_volume_steps(await self._read_step_start_volume())
         finally:
             self._volume_target = None
             self._volume_stepping = False
             self.async_write_ha_state()
+
+    async def _read_step_start_volume(self) -> int:
+        """Read the level that the volume steps start from and write it to the snapshot.
+
+        Raises:
+            HomeAssistantError: The player is muted or the level cannot be read.
+        """
+        current, muted = await self._client.query_volume()
+        if current is None:
+            if muted:
+                self._snapshot.is_muted = True
+            msg = "Cannot set the volume while muted" if muted else "Cannot read the volume level"
+            raise HomeAssistantError(msg)
+        self._snapshot.is_muted = False
+        self._snapshot.volume_level = current / 100.0
+        return current
+
+    async def _run_volume_steps(self, current: int) -> None:
+        """Send ``VUP``/``VDN`` keys from the level ``current`` until the loop of ``_step_volume`` must stop.
+
+        Raises:
+            HomeAssistantError: A step is not accepted.
+        """
+        # The target is set while ``_step_volume`` runs.
+        while (goal := self._volume_target) is not None and goal != current:
+            step_up = goal > current
+            level = await (self._client.volume_up if step_up else self._client.volume_down)()
+            if level is None:
+                msg = "The player did not accept a volume key"
+                raise HomeAssistantError(msg)
+            moved = (level > current) if step_up else (level < current)
+            current = level
+            self._snapshot.volume_level = current / 100.0
+            # Stop when the level did not move toward the goal or moved
+            # past it, unless a new target came in meanwhile.
+            if goal == self._volume_target and (not moved or (current > goal if step_up else current < goal)):
+                break
 
     @override
     async def async_volume_up(self) -> None:
@@ -2443,17 +2498,7 @@ class MagnetarMediaPlayer(MediaPlayerEntity, RestoreEntity):  # pyright: ignore[
             or replace(prev, curr_time=event.curr_time) != event
         )
         if changed:
-            if event.media_type in _MAGNETAR_AUDIO_MEDIA_TYPES:
-                self._media_content_type = MediaType.MUSIC
-            elif event.media_type in _MAGNETAR_VIDEO_MEDIA_TYPES:
-                self._media_content_type = MediaType.VIDEO
-            else:
-                self._media_content_type = None
-
-            self._media_title = event.track_title or event.title or event.file_name
-            self._media_artist = event.disc_artist or event.artist
-            self._media_album = event.disc_title
-            self._media_duration = _parse_hhmmss(event.total_time) if event.total_time else None
+            self._apply_media_info(event)
 
         media_changed = changed
         position = _parse_hhmmss(event.curr_time) if event.curr_time else None
@@ -2475,6 +2520,20 @@ class MagnetarMediaPlayer(MediaPlayerEntity, RestoreEntity):  # pyright: ignore[
         if media_changed:
             self._schedule_artwork_fetch()
         return changed
+
+    def _apply_media_info(self, event: MagnetarPlayState) -> None:
+        """Set the content type, title, artist, album and duration from a push update."""
+        if event.media_type in _MAGNETAR_AUDIO_MEDIA_TYPES:
+            self._media_content_type = MediaType.MUSIC
+        elif event.media_type in _MAGNETAR_VIDEO_MEDIA_TYPES:
+            self._media_content_type = MediaType.VIDEO
+        else:
+            self._media_content_type = None
+
+        self._media_title = event.track_title or event.title or event.file_name
+        self._media_artist = event.disc_artist or event.artist
+        self._media_album = event.disc_title
+        self._media_duration = _parse_hhmmss(event.total_time) if event.total_time else None
 
     def _apply_volume_update(self, event: MagnetarVolumeUpdate) -> bool:
         """Update real volume/mute state from a push update. Returns True when it changed."""

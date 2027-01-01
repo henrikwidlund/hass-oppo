@@ -215,6 +215,16 @@ _UDT_VALUE_TO_DISC_TYPE: dict[str, str] = {
     "UNKW": DiscType.UNKNOWN_DISC.value,
 }
 
+# Status update code -> event name, for the updates whose value is passed on as it is.
+_PLAIN_VALUE_EVENTS: dict[str, str] = {
+    "UTC": "time_code",
+    "UAT": "audio_type",
+    "UST": "subtitle_type",
+    "UIS": "input_source",
+    "UVO": "video_resolution",
+    "UAR": "aspect_ratio",
+}
+
 
 def enable_tcp_keepalive(raw_sock: socket.socket) -> None:
     """Enable TCP keepalive so a dead connection is detected without waiting for a write.
@@ -463,22 +473,8 @@ class OppoClient(StreamingTcpClient[tuple[str, str]]):
             raise
 
         # If streaming loop is active, use a future that it will complete
-        if use_streaming_response and pending_response is not None:
-            try:
-                return await asyncio.wait_for(pending_response, timeout=DEFAULT_TIMEOUT)
-            except TimeoutError:
-                # A late reply with a command code is dropped by the code check
-                # only while another command waits; with no command waiting it
-                # becomes an "unknown" event. A late reply with the same code
-                # answers the next command with that code. A late reply
-                # without a code (verbose mode 0) can still answer the next
-                # command; see match_reply.
-                _LOGGER.debug("Command %s timed out waiting for response", command)
-                return None
-            finally:
-                if self._pending_response is pending_response:
-                    self._pending_response = None
-                    self._pending_code = None
+        if pending_response is not None:
+            return await self._wait_pending_response(pending_response, command)
 
         # No streaming loop - read directly
         try:
@@ -492,6 +488,24 @@ class OppoClient(StreamingTcpClient[tuple[str, str]]):
             # Same reason as for a timeout; closes without waiting, so the cancel is not delayed.
             self._close_connection_now()
             raise
+
+    async def _wait_pending_response(self, pending_response: asyncio.Future[str | None], command: str) -> str | None:
+        """Wait for the streaming loop to complete the reply to ``command``, or return None on a timeout."""
+        try:
+            return await asyncio.wait_for(pending_response, timeout=DEFAULT_TIMEOUT)
+        except TimeoutError:
+            # A late reply with a command code is dropped by the code check
+            # only while another command waits; with no command waiting it
+            # becomes an "unknown" event. A late reply with the same code
+            # answers the next command with that code. A late reply
+            # without a code (verbose mode 0) can still answer the next
+            # command; see match_reply.
+            _LOGGER.debug("Command %s timed out waiting for response", command)
+            return None
+        finally:
+            if self._pending_response is pending_response:
+                self._pending_response = None
+                self._pending_code = None
 
     async def _read_response(self, expected_code: str) -> str | None:
         """Read frames until the reply to the command with ``expected_code`` comes.
@@ -871,36 +885,14 @@ class OppoClient(StreamingTcpClient[tuple[str, str]]):
         reader = self._reader
         try:
             while reader is not None and self._connected:
-                try:
-                    data = await reader.readuntil(b"\r")
-                except asyncio.CancelledError:
-                    raise
-                except asyncio.LimitOverrunError:
-                    _LOGGER.warning(_FRAME_TOO_LONG_WARNING, self._host)
-                    self._mark_connection_lost()
-                    break
-                except asyncio.IncompleteReadError, OSError:
-                    _LOGGER.debug("Streaming connection lost")
-                    self._mark_connection_lost()
-                    break
-                if not self._is_current_reader():
+                data = await self._read_streaming_frame(reader)
+                if data is None or not self._is_current_reader():
                     break
 
                 # Per-frame parse errors must not tear down the socket - they
                 # affect a single message at most. Log and keep reading.
                 try:
-                    frame = data.decode("latin-1").strip()
-                    if not frame:
-                        continue
-                    _LOGGER.debug("Received frame: %s", frame)
-
-                    # Check if this is a command response (for pending commands)
-                    if self._try_complete_pending_response(frame):
-                        continue
-
-                    event = self._parse_streaming_frame(frame)
-                    if event:
-                        self._enqueue_streaming_event(event)
+                    self._handle_streaming_frame(data)
                 except Exception:
                     _LOGGER.exception("Error parsing streaming frame")
         finally:
@@ -908,6 +900,32 @@ class OppoClient(StreamingTcpClient[tuple[str, str]]):
             if self._is_current_reader():
                 self._end_pending_response()
             await self._finalize_streaming_loop()
+
+    async def _read_streaming_frame(self, reader: asyncio.StreamReader) -> bytes | None:
+        """Read one frame, or mark the connection as lost and return None when the read fails."""
+        try:
+            return await reader.readuntil(b"\r")
+        except asyncio.LimitOverrunError:
+            _LOGGER.warning(_FRAME_TOO_LONG_WARNING, self._host)
+        except asyncio.IncompleteReadError, OSError:
+            _LOGGER.debug("Streaming connection lost")
+        self._mark_connection_lost()
+        return None
+
+    def _handle_streaming_frame(self, data: bytes) -> None:
+        """Complete the pending command with the frame, or queue it as a streaming event."""
+        frame = data.decode("latin-1").strip()
+        if not frame:
+            return
+        _LOGGER.debug("Received frame: %s", frame)
+
+        # Check if this is a command response (for pending commands)
+        if self._try_complete_pending_response(frame):
+            return
+
+        event = self._parse_streaming_frame(frame)
+        if event:
+            self._enqueue_streaming_event(event)
 
     def _end_pending_response(self) -> None:
         """Clear the pending command reply and complete it with None, so the command ends at once."""
@@ -959,6 +977,9 @@ class OppoClient(StreamingTcpClient[tuple[str, str]]):
         code = frame[1:4]
         value = frame[5:]
 
+        if (name := _PLAIN_VALUE_EVENTS.get(code)) is not None:
+            return name, value
+
         if code == "UPW":
             state = "on" if value == "1" else "off"
             return "power", state
@@ -968,41 +989,28 @@ class OppoClient(StreamingTcpClient[tuple[str, str]]):
             return "playback", status
 
         if code == "UVL":
-            if value == "MUT":
-                return "volume", "mute"
-            # "095" gives "95". Text that is not a volume in 0..100 is an
-            # unknown event, so it is never read as a volume level.
-            level = parse_ascii_int(value, _MAX_VOLUME)
-            if level is None:
-                return "unknown", f"{code} {value}"
-            return "volume", str(level)
+            return self._parse_streaming_volume(value)
 
         if code == "UDT":
             disc_type = self._parse_streaming_disc_type(value)
             return "disc_type", disc_type
 
-        if code == "UAT":
-            return "audio_type", value
-
-        if code == "UST":
-            return "subtitle_type", value
-
-        if code == "UIS":
-            return "input_source", value
-
-        if code == "UTC":
-            return "time_code", value
-
-        if code == "UVO":
-            return "video_resolution", value
-
         if code == "U3D":
             return "three_d", "3d" if value == "3D" else "2d"
 
-        if code == "UAR":
-            return "aspect_ratio", value
-
         return "unknown", f"{code} {value}"
+
+    @staticmethod
+    def _parse_streaming_volume(value: str) -> tuple[str, str]:
+        """Parse a streaming volume update value."""
+        if value == "MUT":
+            return "volume", "mute"
+        # "095" gives "95". Text that is not a volume in 0..100 is an
+        # unknown event, so it is never read as a volume level.
+        level = parse_ascii_int(value, _MAX_VOLUME)
+        if level is None:
+            return "unknown", f"UVL {value}"
+        return "volume", str(level)
 
     @staticmethod
     def _parse_streaming_playback(value: str) -> str:

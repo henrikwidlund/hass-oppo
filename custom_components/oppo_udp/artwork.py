@@ -335,42 +335,60 @@ def _search_items(body: object, key: str) -> list[_SearchItem] | None:
     ``releases``; when present, it must be a list of objects with a string
     ``id``.
     """
-    if not isinstance(body, dict):
+    fields = _as_object(body)
+    if fields is None:
         return None
-    items = cast("dict[str, object]", body).get(key)
+    items = fields.get(key)
     if not isinstance(items, list):
         return None
     is_release = key == "releases"
     result: list[_SearchItem] = []
     for item in cast("list[object]", items):
-        if not isinstance(item, dict):
+        if (checked := _search_item(item, is_release=is_release)) is None:
             return None
-        fields = cast("dict[str, object]", item)
-        score = fields.get("score")
-        if isinstance(score, str):
-            if (score := parse_ascii_int(score, 100)) is None:
-                return None
-        elif type(score) is not int or not 0 <= score <= 100:
-            return None
-        if is_release:
-            release_id = fields.get("id")
-            if not isinstance(release_id, str):
-                return None
-            result.append(_SearchItem(score, (release_id,)))
-            continue
-        if "releases" not in fields:
-            result.append(_SearchItem(score, ()))
-            continue
-        releases = fields["releases"]
-        if not isinstance(releases, list):
-            return None
-        release_ids: list[str] = []
-        for rel in cast("list[object]", releases):
-            if not isinstance(rel, dict) or not isinstance(rel_id := cast("dict[str, object]", rel).get("id"), str):
-                return None
-            release_ids.append(rel_id)
-        result.append(_SearchItem(score, tuple(release_ids)))
+        result.append(checked)
     return result
+
+
+def _as_object(value: object) -> dict[str, object] | None:
+    """Return ``value`` as a JSON object, or None when it is not one."""
+    return cast("dict[str, object]", value) if isinstance(value, dict) else None
+
+
+def _search_item(item: object, *, is_release: bool) -> _SearchItem | None:
+    """Return one checked item of a search reply, or None when it has an unexpected shape."""
+    fields = _as_object(item)
+    if fields is None or (score := _search_score(fields.get("score"))) is None:
+        return None
+    if is_release:
+        release_id = fields.get("id")
+        return _SearchItem(score, (release_id,)) if isinstance(release_id, str) else None
+    if "releases" not in fields:
+        return _SearchItem(score, ())
+    release_ids = _release_ids(fields["releases"])
+    return None if release_ids is None else _SearchItem(score, release_ids)
+
+
+def _search_score(score: object) -> int | None:
+    """Return the score of a search item, or None when it is not a score from 0 to 100."""
+    if isinstance(score, str):
+        return parse_ascii_int(score, 100)
+    if type(score) is int and 0 <= score <= 100:
+        return score
+    return None
+
+
+def _release_ids(releases: object) -> tuple[str, ...] | None:
+    """Return the ids of the releases of a recording, or None when the list has an unexpected shape."""
+    if not isinstance(releases, list):
+        return None
+    release_ids: list[str] = []
+    for rel in cast("list[object]", releases):
+        fields = _as_object(rel)
+        if fields is None or not isinstance(rel_id := fields.get("id"), str):
+            return None
+        release_ids.append(rel_id)
+    return tuple(release_ids)
 
 
 def _best_release_ids(items: list[_SearchItem]) -> list[str]:
