@@ -370,8 +370,9 @@ async def test_user_configured_host_aborts(validation: list[dict[str, Any]]) -> 
     """A host that an entry already has aborts the flow."""
     del validation
     flow = make_flow(FakeHass(FakeEntry({CONF_HOST: "192.0.2.1"}, "192.0.2.1")))
+    data = user_input()
     with pytest.raises(AbortFlow, match="already_configured"):
-        await flow.async_step_user(user_input())
+        await flow.async_step_user(data)
 
 
 # --- Reconfigure step ---

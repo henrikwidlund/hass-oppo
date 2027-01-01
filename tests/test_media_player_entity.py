@@ -1123,7 +1123,8 @@ async def test_unanswered_set_command_logs(
     entity = make_entity(client, MODEL_UDP203)
     await call(entity)
     assert warnings(caplog) == [f"Player 192.0.2.1 did not accept the {name} command"]
-    assert not (entity._svl_ignored or entity._sis_ignored)
+    assert not entity._svl_ignored
+    assert not entity._sis_ignored
 
 
 async def test_bare_ok_to_sis_keeps_source(caplog: pytest.LogCaptureFixture) -> None:

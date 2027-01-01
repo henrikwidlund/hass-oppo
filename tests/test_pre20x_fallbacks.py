@@ -892,7 +892,8 @@ async def test_no_fallback(model: str, case: str) -> None:
     await entity.async_set_volume_level(0.5)
     await entity.async_select_source(entity._source_list[1])
     assert client.commands == ["SVL 50", "SIS 1"]
-    assert not (entity._svl_ignored or entity._sis_ignored)
+    assert not entity._svl_ignored
+    assert not entity._sis_ignored
 
 
 @pytest.mark.parametrize(("volume", "key"), [(0.5, "VUP"), (0.1, "VDN")])
@@ -1051,7 +1052,9 @@ async def test_connect_resets_session_flags() -> None:
     entity = make_entity(client)
     entity._svl_ignored = entity._sis_ignored = entity._status_seen = True
     await entity._connect_and_stream()
-    assert not (entity._svl_ignored or entity._sis_ignored or entity._status_seen)
+    assert not entity._svl_ignored
+    assert not entity._sis_ignored
+    assert not entity._status_seen
     await stop(entity)
 
 
@@ -1081,7 +1084,10 @@ async def test_session_reset_clears_flags() -> None:
     entity = make_entity(client)
     entity._svl_ignored = entity._sis_ignored = entity._status_seen = entity._rebuild_pending = True
     entity._reset_session_state()
-    assert not (entity._svl_ignored or entity._sis_ignored or entity._status_seen or entity._rebuild_pending)
+    assert not entity._svl_ignored
+    assert not entity._sis_ignored
+    assert not entity._status_seen
+    assert not entity._rebuild_pending
 
 
 def test_set_reply_is_not_a_flag() -> None:
@@ -1268,11 +1274,9 @@ async def test_fallback_raises_when_off(command: str, power: PowerState) -> None
     entity = make_entity(client)
     entity._svl_ignored = entity._sis_ignored = True
     entity._snapshot.power_state = power
+    call = entity.async_set_volume_level(0.5) if command == "volume" else entity.async_select_source("HDMI Back")
     with pytest.raises(HomeAssistantError, match=exact("The player is off or its power state is unknown")):
-        if command == "volume":
-            await entity.async_set_volume_level(0.5)
-        else:
-            await entity.async_select_source("HDMI Back")
+        await call
     assert client.commands == []
     assert client.qvl_count == 0
 
@@ -1434,8 +1438,8 @@ async def test_volume_failed_step_keeps_reached_level() -> None:
         return await real_volume_up()
 
     client.volume_up = volume_up
-    with pytest.raises(HomeAssistantError, match=exact("The player did not accept a volume key")):
-        async with asyncio.timeout(1):
+    async with asyncio.timeout(1):
+        with pytest.raises(HomeAssistantError, match=exact("The player did not accept a volume key")):
             await entity.async_set_volume_level(0.30)
     assert entity._snapshot.volume_level == 0.22
     assert client.writes == 1

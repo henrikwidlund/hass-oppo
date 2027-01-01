@@ -498,16 +498,14 @@ def test_cache_never_exceeds_bound(ops: list[tuple[int, int, int]]) -> None:
     """The cache never holds more than the bound, and the newest store is always kept."""
     service = make_service()
     clock = Clock()
-    original = artwork.time
-    artwork.time = clock
-    try:
+    # The monkeypatch fixture lives for the whole test, not for one example.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(artwork, "time", clock)
         for key, ttl, step in ops:
             clock.now += step
             service._store((str(key),), None, ttl)
             assert len(service._cache) <= artwork._CACHE_MAX_ENTRIES
             assert next(reversed(service._cache)) == (str(key),)
-    finally:
-        artwork.time = original
 
 
 # --- User agent and shared service ---
