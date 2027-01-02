@@ -5,10 +5,13 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import logging
 from types import SimpleNamespace, TracebackType
-from typing import TYPE_CHECKING, Any, Self, override
+from typing import TYPE_CHECKING, Any, Self, cast, override
 import urllib.parse
 
+import aiohttp
 import custom_components.oppo_udp as integration
 from custom_components.oppo_udp import artwork
 from custom_components.oppo_udp.artwork import (
@@ -438,6 +441,261 @@ async def test_cache_is_bounded(clock: Clock, session: FakeSession, monkeypatch:
     assert list(service._cache) == [("b", "1"), ("c", "1"), ("d", "1")]
     service._store(("e", "1"), None, 1000)
     assert list(service._cache) == [("c", "1"), ("d", "1"), ("e", "1")]
+
+
+class BadJsonResponse(FakeResponse):
+    """HTTP 200 response whose body cannot be read as JSON."""
+
+    def __init__(self, error: Exception) -> None:
+        """Store the error that ``json`` raises."""
+        super().__init__(200)
+        self._error = error
+
+    @override
+    async def json(self) -> object:
+        """Raise the error."""
+        raise self._error
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        json.JSONDecodeError("Expecting value", "<html>", 0),
+        aiohttp.ContentTypeError(
+            cast("aiohttp.RequestInfo", SimpleNamespace(real_url="https://musicbrainz.org/")),
+            (),
+            status=200,
+            message="Attempt to decode JSON with unexpected mimetype: text/html",
+        ),
+    ],
+    ids=["bad_json", "wrong_content_type"],
+)
+async def test_unreadable_json_is_cached_short(clock: Clock, session: FakeSession, error: Exception) -> None:
+    """A body that is not JSON, or has another content type, is an error: None cached for the short time."""
+    service = make_service()
+    session.mb_reply = BadJsonResponse(error)
+    assert await service.get_cover_url("Artist", "Album", None) is None
+    assert await service.get_cover_url("Artist", "Album", None) is None
+    assert len(session.requests) == 1
+    clock.now += artwork._ERROR_CACHE_TTL
+    assert await service.get_cover_url("Artist", "Album", None) is None
+    assert len(session.requests) == 2
+
+
+class GatedResponse(FakeResponse):
+    """Response that waits for ``gate`` when it is entered; ``entered`` is set when the wait starts."""
+
+    def __init__(self, status: int, body: object = None) -> None:
+        """Start closed."""
+        super().__init__(status, body)
+        self.gate = asyncio.Event()
+        self.entered = asyncio.Event()
+
+    @override
+    async def __aenter__(self) -> Self:
+        """Wait for the gate."""
+        self.entered.set()
+        await self.gate.wait()
+        return self
+
+
+@pytest.mark.usefixtures("clock")
+async def test_concurrent_lookups_of_one_key_send_one_request(session: FakeSession) -> None:
+    """Two lookups of the same key at the same time send one search; the second one reads the cache."""
+    service = make_service()
+    reply = GatedResponse(200, releases(RELEASE_IDS[0]))
+    session.mb_reply = reply
+    session.cover_reply[RELEASE_IDS[0]] = FakeResponse(200)
+    first = asyncio.create_task(service.get_cover_url("Artist", "Album", None))
+    second = asyncio.create_task(service.get_cover_url("Artist", "Album", None))
+    async with asyncio.timeout(5):
+        await reply.entered.wait()
+        # The second lookup now waits for the lock.
+        await asyncio.sleep(0)
+        assert not first.done()
+        assert not second.done()
+        reply.gate.set()
+        urls = await asyncio.gather(first, second)
+    assert urls == [f"https://coverartarchive.org/release/{RELEASE_IDS[0]}/front-500"] * 2
+    assert [method for method, _ in session.requests] == ["GET", "HEAD"]
+
+
+@pytest.mark.usefixtures("clock")
+async def test_cancel_during_fetch_stores_nothing(session: FakeSession) -> None:
+    """A lookup that is cancelled during its request caches nothing and frees the lock for the next lookup."""
+    service = make_service()
+    reply = GatedResponse(200, releases(RELEASE_IDS[0]))
+    session.mb_reply = reply
+    session.cover_reply[RELEASE_IDS[0]] = FakeResponse(200)
+    lookup = asyncio.create_task(service.get_cover_url("Artist", "Album", None))
+    async with asyncio.timeout(5):
+        await reply.entered.wait()
+        lookup.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await lookup
+        assert service._cache == {}
+        assert not service._lock.locked()
+        reply.gate.set()
+        assert await service.get_cover_url("Artist", "Album", None) is not None
+    assert [method for method, _ in session.requests] == ["GET", "GET", "HEAD"]
+
+
+async def test_rate_limit_waits_for_the_rest_of_the_interval(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A MusicBrainz request less than one second after the last one waits for the rest of that second."""
+    clock = Clock()
+    sleeps: list[float] = []
+
+    async def sleep(delay: float) -> None:
+        sleeps.append(delay)
+        clock.now += delay
+
+    monkeypatch.setattr(artwork, "time", clock)
+    monkeypatch.setattr(artwork, "asyncio", SimpleNamespace(sleep=sleep, Lock=asyncio.Lock))
+    service = make_service()
+    await service._rate_limit_mb()
+    assert sleeps == []
+    clock.now += 0.25
+    await service._rate_limit_mb()
+    assert sleeps == [0.75]
+    assert service._last_mb_request == clock.now
+    clock.now += artwork._MB_RATE_LIMIT
+    await service._rate_limit_mb()
+    assert sleeps == [0.75]
+
+
+# --- Logging of failed requests ---
+
+
+def log_records(caplog: pytest.LogCaptureFixture, level: int) -> list[logging.LogRecord]:
+    """Return the records of the artwork module at ``level``."""
+    return [r for r in caplog.records if r.name == artwork.__name__ and r.levelno == level]
+
+
+def failure_records(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    """Return the debug records of requests that raised."""
+    return [r for r in log_records(caplog, logging.DEBUG) if " request failed: " in r.getMessage()]
+
+
+def failure_errors(caplog: pytest.LogCaptureFixture) -> list[type[BaseException] | None]:
+    """Return the error type in the traceback of each debug record of a request that raised."""
+    return [r.exc_info[0] if r.exc_info else None for r in failure_records(caplog)]
+
+
+@pytest.mark.usefixtures("clock")
+async def test_failed_requests_warn_once_per_outage(session: FakeSession, caplog: pytest.LogCaptureFixture) -> None:
+    """The first failed request warns without a traceback; later ones log at debug until a request succeeds."""
+    caplog.set_level(logging.DEBUG, logger=artwork.__name__)
+    service = make_service()
+    session.mb_reply = OSError("network down")
+    assert await service.get_cover_url("Artist", "Album 1", None) is None
+    warnings = log_records(caplog, logging.WARNING)
+    assert len(warnings) == 1
+    assert not warnings[0].exc_info
+    message = warnings[0].getMessage()
+    assert message.startswith("MusicBrainz request failed: https://musicbrainz.org/ws/2/release/")
+    assert message.endswith(": OSError: network down")
+
+    # The same outage: the next failed request logs at debug, with the traceback.
+    session.mb_reply = TimeoutError()
+    assert await service.get_cover_url("Artist", "Album 2", None) is None
+    assert failure_errors(caplog) == [TimeoutError]
+    assert failure_records(caplog)[0].getMessage().endswith(": TimeoutError: no details")
+
+    # An HTTP error status has its own warning and does not end the outage.
+    session.mb_reply = FakeResponse(503)
+    assert await service.get_cover_url("Artist", "Album 3", None) is None
+    assert len(log_records(caplog, logging.WARNING)) == 2
+    assert log_records(caplog, logging.WARNING)[1].getMessage().startswith("MusicBrainz returned 503")
+    session.mb_reply = OSError("network down")
+    assert await service.get_cover_url("Artist", "Album 4", None) is None
+    assert failure_errors(caplog) == [TimeoutError, OSError]
+
+    # HTTP 200 with a body that is not JSON does not end the outage.
+    session.mb_reply = BadJsonResponse(json.JSONDecodeError("Expecting value", "<html>", 0))
+    assert await service.get_cover_url("Artist", "Album 5", None) is None
+    session.mb_reply = OSError("network down")
+    assert await service.get_cover_url("Artist", "Album 6", None) is None
+    assert failure_errors(caplog) == [TimeoutError, OSError, json.JSONDecodeError, OSError]
+    assert len(log_records(caplog, logging.WARNING)) == 2
+
+    # A good request ends the outage, so the next failure warns again.
+    session.mb_reply = FakeResponse(200, releases())
+    assert await service.get_cover_url("Artist", "Album 7", None) is None
+    assert len(log_records(caplog, logging.WARNING)) == 2
+    session.mb_reply = OSError("network down")
+    assert await service.get_cover_url("Artist", "Album 8", None) is None
+    warnings = log_records(caplog, logging.WARNING)
+    assert len(warnings) == 3
+    assert not warnings[2].exc_info
+    assert warnings[2].getMessage().startswith("MusicBrainz request failed: ")
+    assert len(failure_errors(caplog)) == 4
+
+
+@pytest.mark.usefixtures("clock")
+async def test_cover_archive_outage_warns_once_while_musicbrainz_works(
+    session: FakeSession, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Each service has its own outage: a good MusicBrainz request does not end one of the Cover Art Archive."""
+    caplog.set_level(logging.DEBUG, logger=artwork.__name__)
+    service = make_service()
+    session.mb_reply = FakeResponse(200, releases(RELEASE_IDS[0]))
+    session.cover_reply[RELEASE_IDS[0]] = TimeoutError()
+    for number in range(3):
+        assert await service.get_cover_url("Artist", f"Album {number}", None) is None
+    warnings = log_records(caplog, logging.WARNING)
+    assert len(warnings) == 1
+    assert not warnings[0].exc_info
+    assert warnings[0].getMessage() == (
+        f"Cover Art Archive request failed: https://coverartarchive.org/release/{RELEASE_IDS[0]}/front-500: "
+        "TimeoutError: no details"
+    )
+    assert failure_errors(caplog) == [TimeoutError, TimeoutError]
+
+    # A MusicBrainz failure in that time is a new outage of its own service.
+    session.mb_reply = OSError("network down")
+    assert await service.get_cover_url("Artist", "Album 3", None) is None
+    warnings = log_records(caplog, logging.WARNING)
+    assert len(warnings) == 2
+    assert warnings[1].getMessage().startswith("MusicBrainz request failed: ")
+
+
+@pytest.mark.usefixtures("clock")
+async def test_cover_archive_reply_keeps_musicbrainz_outage(
+    session: FakeSession, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A reply of the Cover Art Archive does not end an outage of MusicBrainz."""
+    caplog.set_level(logging.DEBUG, logger=artwork.__name__)
+    service = make_service()
+    session.mb_reply = OSError("network down")
+    assert await service.get_cover_url("Artist", "Album 1", None) is None
+    assert len(log_records(caplog, logging.WARNING)) == 1
+    assert failure_errors(caplog) == []
+    session.cover_reply[RELEASE_IDS[0]] = FakeResponse(200)
+    assert await service._check_cover_art(cast("aiohttp.ClientSession", session), RELEASE_IDS[0]) is True
+    assert await service.get_cover_url("Artist", "Album 2", None) is None
+    warnings = log_records(caplog, logging.WARNING)
+    assert len(warnings) == 1
+    assert warnings[0].getMessage().startswith("MusicBrainz request failed: ")
+    assert failure_errors(caplog) == [OSError]
+
+
+@pytest.mark.usefixtures("clock")
+@pytest.mark.parametrize("cover", [FakeResponse(200), FakeResponse(404), FakeResponse(503)])
+async def test_cover_archive_reply_ends_outage(
+    session: FakeSession, caplog: pytest.LogCaptureFixture, cover: FakeResponse
+) -> None:
+    """Any reply of the Cover Art Archive ends an outage, so the next failed request warns again."""
+    service = make_service()
+    http = cast("aiohttp.ClientSession", session)
+    session.cover_reply[RELEASE_IDS[0]] = OSError("network down")
+    assert await service._check_cover_art(http, RELEASE_IDS[0]) is None
+    assert await service._check_cover_art(http, RELEASE_IDS[0]) is None
+    assert len(log_records(caplog, logging.WARNING)) == 1
+    session.cover_reply[RELEASE_IDS[0]] = cover
+    await service._check_cover_art(http, RELEASE_IDS[0])
+    session.cover_reply[RELEASE_IDS[0]] = OSError("network down")
+    assert await service._check_cover_art(http, RELEASE_IDS[0]) is None
+    assert len(log_records(caplog, logging.WARNING)) == 2
 
 
 _JSON_KEYS = st.sampled_from(["releases", "recordings", "score", "id"]) | st.text(max_size=3)

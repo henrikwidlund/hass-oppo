@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from datetime import timedelta
-import ipaddress
+from itertools import islice
 import logging
 import socket
 from typing import TYPE_CHECKING, override
@@ -48,6 +48,8 @@ _OREMOTE_MARKER = "REPORT ADDRESS TO OREMOTE:"
 # re-probed periodically to catch ones that were off or joined the network
 # after startup. Matches the Magnetar/SSDP rescan cadence below.
 _OREMOTE_PROBE_INTERVAL = timedelta(minutes=10)
+# Longest player name taken from a reply.
+_MAX_NAME_LENGTH = 64
 
 # Every model includes its own designation in the OREMOTE reply's text (e.g.
 # "UDP-203_OPPO UDP-203 REPORT ADDRESS TO OREMOTE:..."), so a plain substring
@@ -72,21 +74,15 @@ def _guess_model_from_oremote_text(message: str) -> str | None:
     return None
 
 
-def _is_usable_unicast(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    """Return True when Home Assistant can connect to the address.
+def _clean_name(name: str) -> str:
+    """Return the printable characters of ``name``, at most ``_MAX_NAME_LENGTH`` of them.
 
-    Rejects the unspecified, loopback, multicast and link-local addresses,
-    reserved ones, which include the broadcast 255.255.255.255, and IPv4
-    0.0.0.0/8 ("this network").
+    Spaces at both ends are removed.
     """
-    return not (
-        (address.version == 4 and address.packed[0] == 0)
-        or address.is_unspecified
-        or address.is_loopback
-        or address.is_multicast
-        or address.is_link_local
-        or address.is_reserved
-    )
+    name = name.strip()
+    if len(name) <= _MAX_NAME_LENGTH and name.isprintable():
+        return name
+    return "".join(islice((c for c in name if c.isprintable()), _MAX_NAME_LENGTH)).strip()
 
 
 def _parse_oremote_reply(message: str, sender_host: str) -> dict[str, str | int] | None:
@@ -99,40 +95,37 @@ def _parse_oremote_reply(message: str, sender_host: str) -> dict[str, str | int]
     second underscore, and a space after the colon too, so this doesn't
     assume either separator is present.
 
-    The host comes from the reply text. When it is not a usable unicast IP
-    address, ``sender_host`` (the source address of the datagram) is used.
+    Any host on the network can send a reply, so its text is not trusted.
+    The host is always ``sender_host`` (the source address of the datagram);
+    the address in the text is only skipped to find the port. The message
+    ends at the first NUL. The name keeps only its printable characters, at
+    most ``_MAX_NAME_LENGTH``; an empty name becomes the host.
     """
-    message = message.rstrip("\x00")
+    message = message.partition("\x00")[0]
     marker_index = message.find(_OREMOTE_MARKER)
     if marker_index == -1:
         return None
 
-    head = message[:marker_index].rstrip(" _")
-    first_underscore = head.find("_")
-    name = head if first_underscore == -1 else head[first_underscore + 1 :]
-    name = name.strip()
-
-    tail = message[marker_index + len(_OREMOTE_MARKER) :].lstrip()
-    host_text, _sep, port_text = tail.partition(":")
-    port_text = port_text.strip()
-    port = parse_ascii_int(port_text, 65535)
+    # The text between the marker and the first colon is the address.
+    port = parse_ascii_int(message[marker_index + len(_OREMOTE_MARKER) :].partition(":")[2].strip(), 65535)
     if port is None or port == 0:
         return None
-    try:
-        address = ipaddress.ip_address(host_text.strip())
-    except ValueError:
-        host = sender_host
-    else:
-        host = str(address) if _is_usable_unicast(address) else sender_host
 
-    result: dict[str, str | int] = {CONF_HOST: host, CONF_PORT: port, CONF_NAME: name or host}
+    head = message[:marker_index].rstrip(" _")
+    first_underscore = head.find("_")
+    name = _clean_name(head if first_underscore == -1 else head[first_underscore + 1 :])
+
+    result: dict[str, str | int] = {CONF_HOST: sender_host, CONF_PORT: port, CONF_NAME: name or sender_host}
     if (model := _guess_model_from_oremote_text(message)) is not None:
         result[CONF_MODEL] = model
     return result
 
 
 class _DiscoveryProtocol(asyncio.DatagramProtocol):
-    """Parse incoming legacy OREMOTE discovery replies."""
+    """Parse incoming legacy OREMOTE discovery replies.
+
+    The host of a discovery flow is the source address of the datagram.
+    """
 
     def __init__(self, hass: HomeAssistant) -> None:
         self._hass = hass

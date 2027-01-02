@@ -27,6 +27,11 @@ if TYPE_CHECKING:
 
 _LOGGER = logging.getLogger(__name__)
 
+# The service names in log messages.
+_MUSICBRAINZ = "MusicBrainz"
+_COVER_ART_ARCHIVE = "Cover Art Archive"
+# Log message of a request that raised: service, URL, error text.
+_REQUEST_FAILED = "%s request failed: %s: %s"
 _MB_BASE = "https://musicbrainz.org/ws/2"
 _CAA_BASE = "https://coverartarchive.org/release"
 # A found cover or a real "no match" (HTTP 200 with no usable release).
@@ -118,6 +123,12 @@ def _strip_artist_prefix(artist: str, album: str) -> str:
     return album
 
 
+def _error_text(err: Exception) -> str:
+    """Return the type and the text of an error for a log message."""
+    # A bare TimeoutError has no text.
+    return f"{type(err).__name__}: {str(err) or 'no details'}"
+
+
 def _user_agent(hass: HomeAssistant) -> str:
     """Return the User-Agent that MusicBrainz asks for: app/version and a contact URL.
 
@@ -148,6 +159,9 @@ class AlbumArtworkService:
         self._cache: dict[tuple[str | None, ...], tuple[str | None, float]] = {}
         self._lock = asyncio.Lock()
         self._last_mb_request: float = 0.0
+        # The services whose failed request was logged as a warning. A good
+        # request to a service removes it.
+        self._failed_services: set[str] = set()
 
     async def get_cover_url(
         self,
@@ -285,12 +299,27 @@ class AlbumArtworkService:
             async with session.get(url, headers=self._headers, timeout=_REQUEST_TIMEOUT) as resp:
                 if resp.status == 200:
                     result: object = await resp.json()
+                    self._failed_services.discard(_MUSICBRAINZ)
                     return result
                 _LOGGER.warning("MusicBrainz returned %s for %s", resp.status, url)
                 return None
-        except Exception:
-            _LOGGER.warning("Error querying MusicBrainz: %s", url, exc_info=True)
+        except Exception as err:
+            level = self._failure_log_level(_MUSICBRAINZ)
+            _LOGGER.log(level, _REQUEST_FAILED, _MUSICBRAINZ, url, _error_text(err), exc_info=level == logging.DEBUG)
             return None
+
+    def _failure_log_level(self, service: str) -> int:
+        """Return the log level for a request to ``service`` that raised.
+
+        The first failure of an outage is a warning. The later ones log at
+        debug, where the caller adds the traceback. Each service has its own
+        outage. It ends with the next good request: a MusicBrainz reply with
+        HTTP 200 and a JSON body, or any reply of the Cover Art Archive.
+        """
+        if service in self._failed_services:
+            return logging.DEBUG
+        self._failed_services.add(service)
+        return logging.WARNING
 
     async def _check_cover_art(self, session: aiohttp.ClientSession, release_id: str) -> bool | None:
         """Return True when the release has a front cover, False on HTTP 404, None on an error.
@@ -305,14 +334,18 @@ class AlbumArtworkService:
                 timeout=_REQUEST_TIMEOUT,
                 allow_redirects=True,
             ) as resp:
+                self._failed_services.discard(_COVER_ART_ARCHIVE)
                 if resp.ok:
                     return True
                 if resp.status == 404:
                     return False
                 _LOGGER.debug("Cover Art Archive returned %s for release %s", resp.status, release_id)
                 return None
-        except Exception:
-            _LOGGER.warning("Error checking cover art for release %s", release_id, exc_info=True)
+        except Exception as err:
+            level = self._failure_log_level(_COVER_ART_ARCHIVE)
+            _LOGGER.log(
+                level, _REQUEST_FAILED, _COVER_ART_ARCHIVE, url, _error_text(err), exc_info=level == logging.DEBUG
+            )
             return None
 
 
