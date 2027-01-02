@@ -8,7 +8,12 @@ from typing import TYPE_CHECKING, Any, Self, cast
 
 import aiohttp
 from custom_components.oppo_udp import oppo_http_client
-from custom_components.oppo_udp.oppo_http_client import OppoHttpMusicInfo, parse_music_play_info, query_music_play_info
+from custom_components.oppo_udp.oppo_http_client import (
+    HttpQueryError,
+    OppoHttpMusicInfo,
+    parse_music_play_info,
+    query_music_play_info,
+)
 from hypothesis import given, strategies as st
 import pytest
 
@@ -163,12 +168,19 @@ async def test_query_returns_info(monkeypatch: pytest.MonkeyPatch) -> None:
     [
         FakeSession(GOOD_PAYLOAD, get_error=aiohttp.ClientError()),
         FakeSession(GOOD_PAYLOAD, get_error=TimeoutError()),
-        FakeSession(ValueError("not JSON")),
     ],
-    ids=["client_error", "timeout", "bad_json"],
+    ids=["client_error", "timeout"],
 )
-async def test_query_failure_gives_none(monkeypatch: pytest.MonkeyPatch, session: FakeSession) -> None:
-    """A failed request or a body that is not JSON gives None."""
+async def test_query_without_reply_gives_no_reply(monkeypatch: pytest.MonkeyPatch, session: FakeSession) -> None:
+    """A request that gets no HTTP reply gives the NO_REPLY result."""
+    use_session(monkeypatch, session)
+    assert await query_music_play_info(cast("HomeAssistant", object()), "192.0.2.1") is HttpQueryError.NO_REPLY
+    assert len(session.urls) == 1
+
+
+async def test_query_bad_json_gives_none(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A reply whose body is not JSON gives None: the player answered, so it is not NO_REPLY."""
+    session = FakeSession(ValueError("not JSON"))
     use_session(monkeypatch, session)
     assert await query_music_play_info(cast("HomeAssistant", object()), "192.0.2.1") is None
     assert len(session.urls) == 1

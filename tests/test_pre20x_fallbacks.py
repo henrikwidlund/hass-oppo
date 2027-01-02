@@ -7,19 +7,20 @@ from __future__ import annotations
 import asyncio
 from datetime import timedelta
 import re
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, override
 
 from custom_components.oppo_udp import media_player
 from custom_components.oppo_udp.const import HDMI_BACK, MODEL_BDP10X, MODEL_UDP203, SRC_RESP_HDMI_BACK
 from custom_components.oppo_udp.media_player import OppoUDPMediaPlayer, _Snapshot
 from custom_components.oppo_udp.oppo_client import (
     DiscType,
-    InputSource,
     OppoClient,
     PlaybackStatus,
     PowerState,
+    RepeatMode,
     SetReply,
 )
+from custom_components.oppo_udp.oppo_http_client import HttpQueryError, OppoHttpMusicInfo
 from custom_components.oppo_udp.task_util import cancel_and_wait, request_cancel
 import pytest
 
@@ -64,6 +65,9 @@ class FakeClient:
         self.volume = 20
         self.volume_step = 1
         self.muted = False
+        # QVL gets no reply.
+        self.qvl_fails = False
+        self.playback = PlaybackStatus.STOP
         self.input = 0
         self.qis_raw: str | None = None
         self.qis_no_reply = False
@@ -120,23 +124,25 @@ class FakeClient:
         return self.power
 
     async def query_playback_status(self) -> PlaybackStatus:
-        """Return a stopped player."""
-        return PlaybackStatus.STOP
+        """Return the playback status, stopped by default."""
+        return self.playback
 
-    async def query_volume(self) -> tuple[int | None, bool]:
-        """Return the volume."""
+    async def query_volume(self) -> tuple[int | None, bool | None]:
+        """Return the volume, or no volume and an unknown mute state when QVL fails."""
         self.qvl_count += 1
+        if self.qvl_fails:
+            return None, None
         if self.muted:
             return None, True
         return self.volume, False
 
-    async def query_input_source(self) -> tuple[InputSource, str | None]:
+    async def query_input_source(self) -> str | None:
         """Return the input source."""
         if self.qis_no_reply:
-            return InputSource.UNKNOWN, None
+            return None
         if self.qis_raw is not None:
-            return InputSource.UNKNOWN, self.qis_raw
-        return InputSource.UNKNOWN, f"{self.input} INPUT"
+            return self.qis_raw
+        return f"{self.input} INPUT"
 
     async def query_disc_type(self) -> DiscType:
         """Return no disc."""
@@ -223,6 +229,64 @@ class FakeClient:
     async def return_back(self) -> bool:
         """Press RETURN."""
         return await self._key("RET")
+
+
+class TrackClient(FakeClient):
+    """Player that plays an audio disc and answers the playback detail queries."""
+
+    def __init__(self) -> None:
+        """Start 30 seconds into a CD track."""
+        super().__init__()
+        self.playback = PlaybackStatus.PLAY
+        self.disc = DiscType.CD_AUDIO
+        self.elapsed: int | None = 30
+        self.remaining: int | None = 200
+
+    @override
+    async def query_disc_type(self) -> DiscType:
+        """Return the disc type."""
+        return self.disc
+
+    async def query_repeat_mode(self) -> RepeatMode:
+        """Return repeat off."""
+        return RepeatMode.OFF
+
+    async def query_track_elapsed_time(self) -> int | None:
+        """Return the elapsed time."""
+        return self.elapsed
+
+    async def query_track_remaining_time(self) -> int | None:
+        """Return the remaining time."""
+        return self.remaining
+
+    async def query_total_elapsed_time(self) -> int | None:
+        """Return the elapsed time."""
+        return self.elapsed
+
+    async def query_total_remaining_time(self) -> int | None:
+        """Return the remaining time."""
+        return self.remaining
+
+    async def query_track_name(self) -> str | None:
+        """Return the track name."""
+        return "Song"
+
+    async def query_track_album(self) -> str | None:
+        """Return the album."""
+        return "Album"
+
+    async def query_track_performer(self) -> str | None:
+        """Return the artist."""
+        return "Artist"
+
+    async def query_audio_type(self) -> str | None:
+        """Return the audio type."""
+        return "PCM"
+
+    async def play_pause_toggle(self, *, playing: bool) -> bool:
+        """Accept PAU or PLA."""
+        self._control("PAU" if playing else "PLA")
+        return True
 
 
 @pytest.fixture(autouse=True)
@@ -556,6 +620,7 @@ class FakeArtwork:
         (PlaybackStatus.PLAY, "sacd", None, 1),
         (PlaybackStatus.PLAY, "cdda", "HDMI Back", 1),
         (PlaybackStatus.PAUSE, "cdda", None, 0),
+        (PlaybackStatus.FAST_FORWARD, "cdda", None, 0),
     ],
 )
 async def test_poll_clears_album_art(playback: PlaybackStatus, disc_type: str, source: str | None, resets: int) -> None:
@@ -963,17 +1028,15 @@ async def test_volume_muted_raises() -> None:
 
 
 async def test_volume_unknown_level_raises() -> None:
-    """A QVL without a level raises."""
+    """A failed QVL raises and keeps the last known mute state."""
     client = FakeClient()
+    client.qvl_fails = True
     entity = make_entity(client)
     entity._svl_ignored = True
-
-    async def no_level() -> tuple[int | None, bool]:
-        return None, False
-
-    client.query_volume = no_level
+    entity._snapshot.is_muted = True
     with pytest.raises(HomeAssistantError, match=exact("Cannot read the volume level")):
         await entity.async_set_volume_level(0.5)
+    assert entity._snapshot.is_muted
 
 
 async def test_volume_key_without_reply_raises() -> None:
@@ -1517,14 +1580,45 @@ async def test_turn_on_reads_state_while_polling() -> None:
     await stop(entity)
 
 
-async def test_turn_on_no_read_without_poll() -> None:
-    """Without a poll, turn on does not read the state."""
+@pytest.mark.parametrize("command", ["turn_on", "power_toggle"])
+@pytest.mark.parametrize("old_power", [PowerState.OFF, PowerState.UNKNOWN])
+async def test_power_on_without_poll_sets_on(command: str, old_power: PowerState) -> None:
+    """Without a poll, an accepted power-on sets the player on, sends SVM and rebuilds once."""
     client = FakeClient()
-    entity = make_entity(client)
-    entity._snapshot = _Snapshot(power_state=PowerState.OFF)
-    builds = client.builds
+    client.power = PowerState.OFF
+    entity = make_entity(client, MODEL_UDP203)
+    old = _Snapshot(power_state=old_power, media_title="Old")
+    entity._snapshot = old
+    entity._last_progress_title = 1
+    client.build_gate = asyncio.Event()
+    await (entity.async_turn_on() if command == "turn_on" else entity.async_power_toggle())
+    # The state is on and written before the rebuild ends.
+    assert entity._snapshot is not old
+    assert entity._snapshot.power_state == PowerState.ON
+    assert entity._snapshot.media_title is None
+    assert entity._last_progress_title is None
+    assert client.writes == 1
+    assert entity._rebuild_in_progress
+    client.volume = 35
+    client.build_gate.set()
+    await spin()
+    assert client.builds == 1
+    assert entity._snapshot.volume_level == 0.35
+    assert client.commands.count("SVM 3") == 1
+    await stop(entity)
+
+
+async def test_power_on_when_already_on_only_sends_svm() -> None:
+    """An accepted power-on of a player that is known to be on keeps the snapshot and starts no rebuild."""
+    client = FakeClient()
+    entity = make_entity(client, MODEL_UDP203)
+    snapshot = entity._snapshot
     await entity.async_turn_on()
-    assert client.builds == builds
+    await spin()
+    assert entity._snapshot is snapshot
+    assert client.builds == 0
+    assert client.writes == 0
+    assert client.commands == ["PON", "SVM 3"]
     await stop(entity)
 
 
@@ -1667,7 +1761,7 @@ async def test_client_set_input_source_command() -> None:
 
 
 async def test_turn_on_no_read_while_rebuild_runs() -> None:
-    """Turn on does not start a second rebuild while one runs."""
+    """Turn on does not start a second rebuild while one runs: it sets the player on and asks for a rebuild."""
     client = FakeClient()
     entity = make_entity(client)
     entity._snapshot = _Snapshot(power_state=PowerState.OFF)
@@ -1676,7 +1770,42 @@ async def test_turn_on_no_read_while_rebuild_runs() -> None:
     builds = client.builds
     await entity.async_turn_on()
     assert client.builds == builds
+    assert entity._snapshot.power_state == PowerState.ON
+    assert entity._rebuild_pending
+    entity._rebuild_pending = False
     entity._rebuild_in_progress = False
+    await stop(entity)
+
+
+@pytest.mark.parametrize("read_power", [PowerState.OFF, PowerState.UNKNOWN])
+async def test_power_on_with_poll_and_unconfirmed_read_sets_on(
+    read_power: PowerState, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With a poll, a read after the power-on that does not give ON still sets the player on and sends SVM."""
+    # The poll sleeps, so the only polled rebuild is the read after the power-on.
+    monkeypatch.setattr(media_player, "_POLL_INTERVAL", 3600)
+    client = FakeClient()
+    entity = make_entity(client)
+    entity._snapshot = _Snapshot(power_state=PowerState.OFF)
+    entity._start_poll()
+    gate = asyncio.Event()
+    queries = 0
+
+    async def query_power_status() -> PowerState:
+        # The first query is the read; the second one is the rebuild after it, which is held.
+        nonlocal queries
+        queries += 1
+        if queries > 1:
+            await gate.wait()
+        return read_power
+
+    client.query_power_status = query_power_status
+    await entity.async_turn_on()
+    assert queries == 2
+    assert entity._snapshot.power_state == PowerState.ON
+    assert entity._rebuild_in_progress
+    await spin()
+    assert client.commands == ["PON", "SVM 3"]
     await stop(entity)
 
 
@@ -1811,4 +1940,94 @@ async def test_source_other_error_sends_return() -> None:
         await entity.async_select_source("HDMI Front")
     await spin()
     assert client.commands[-1] == "RET"
+    await stop(entity)
+
+
+# --- HTTP metadata backoff ---
+
+
+class HttpApi:
+    """Replaces ``query_music_play_info`` and ``monotonic`` of the entity module."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Start with an API that gives no reply, at time 1000."""
+        self.calls = 0
+        self.result: OppoHttpMusicInfo | HttpQueryError | None = HttpQueryError.NO_REPLY
+        self.now = 1000.0
+        monkeypatch.setattr(media_player, "query_music_play_info", self.query)
+        monkeypatch.setattr(media_player, "monotonic", lambda: self.now)
+
+    async def query(self, hass: object, host: str) -> OppoHttpMusicInfo | HttpQueryError | None:
+        """Count the query and return the result."""
+        del hass, host
+        self.calls += 1
+        return self.result
+
+
+async def rebuild(entity: OppoUDPMediaPlayer) -> None:
+    """Run one rebuild that is not polled."""
+    entity._rebuild_in_progress = True
+    await entity._rebuild_snapshot()
+
+
+async def test_http_query_skipped_after_three_failures(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Three queries in a row with no reply stop the HTTP query for 10 minutes."""
+    api = HttpApi(monkeypatch)
+    entity = make_entity(TrackClient())
+    for _ in range(5):
+        await rebuild(entity)
+    assert api.calls == 3
+    api.now += 599
+    await rebuild(entity)
+    assert api.calls == 3
+    api.now += 1
+    await rebuild(entity)
+    assert api.calls == 4
+    # One more query with no reply starts the skip time again.
+    await rebuild(entity)
+    assert api.calls == 4
+
+
+@pytest.mark.parametrize("reply", [None, OppoHttpMusicInfo(title="T", album="A", artist="R")])
+async def test_http_reply_resets_failure_count(
+    monkeypatch: pytest.MonkeyPatch, reply: OppoHttpMusicInfo | None
+) -> None:
+    """A reply, also one without metadata, resets the count of queries with no reply."""
+    api = HttpApi(monkeypatch)
+    entity = make_entity(TrackClient())
+    await rebuild(entity)
+    await rebuild(entity)
+    api.result = reply
+    await rebuild(entity)
+    assert entity._snapshot.media_title == (reply.title if reply else None)
+    api.result = HttpQueryError.NO_REPLY
+    await rebuild(entity)
+    await rebuild(entity)
+    await rebuild(entity)
+    assert api.calls == 6
+
+
+async def test_http_backoff_reset_on_disconnect(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A connection loss ends the skip time, so the next session queries again."""
+    api = HttpApi(monkeypatch)
+    entity = make_entity(TrackClient())
+    for _ in range(4):
+        await rebuild(entity)
+    assert api.calls == 3
+    entity._handle_disconnect()
+    await rebuild(entity)
+    assert api.calls == 4
+    await rebuild(entity)
+    assert api.calls == 5
+
+
+async def test_http_backoff_reset_on_connect_attempt(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A connect attempt with no disconnect before it also ends the skip time: its first read queries again."""
+    api = HttpApi(monkeypatch)
+    entity = make_entity(TrackClient())
+    for _ in range(4):
+        await rebuild(entity)
+    assert api.calls == 3
+    await entity._connect_and_stream()
+    assert api.calls == 4
     await stop(entity)

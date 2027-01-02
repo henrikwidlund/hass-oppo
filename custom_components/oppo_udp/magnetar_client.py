@@ -52,15 +52,18 @@ _READ_CHUNK_SIZE = 4096
 _MAX_PUSH_BUFFER_SIZE = 65536
 # Highest volume in a push message.
 _MAX_VOLUME = 100
+# Mute value of a push message, in lower case, to the mute state.
+_MUTE_TEXT_TO_STATE: dict[str, bool] = {"true": True, "false": False}
 # Finds the command name of a push message for the debug log.
 _CMD_RE = re.compile(r"<cmd>([^<]{0,64})</cmd>")
 
 
 def parse_mac(mac: str) -> bytes | None:
     """Return the 6 raw bytes of a MAC address, or None if malformed."""
-    if not _MAC_RE.match(mac.strip()):
+    mac = mac.strip()
+    if not _MAC_RE.match(mac):
         return None
-    hex_only = mac.strip().replace(":", "").replace("-", "")
+    hex_only = mac.replace(":", "").replace("-", "")
     return bytes.fromhex(hex_only)
 
 
@@ -107,9 +110,13 @@ class MagnetarPlayState:
 
 @dataclass(frozen=True)
 class MagnetarVolumeUpdate:
-    """Volume/mute state pushed by the player (``UpdateVolume``)."""
+    """Volume/mute state pushed by the player (``UpdateVolume``).
 
-    muted: bool
+    ``muted`` is None when the message has no mute value or one that is
+    neither "true" nor "false".
+    """
+
+    muted: bool | None
     volume: int | None = None
 
 
@@ -182,12 +189,13 @@ def _parse_volume_update(data: Element) -> MagnetarVolumeUpdate:
     """Build a MagnetarVolumeUpdate from an ``UpdateVolume`` message's ``<data>`` element.
 
     A volume above ``_MAX_VOLUME`` is dropped (None), because the volume
-    level is ``volume / 100`` and must be in 0..1.
+    level is ``volume / 100`` and must be in 0..1. A mute value other than
+    "true" or "false" gives None.
     """
     mute_text = (_text(data, "mute") or "").strip().lower()
     volume_text = (_text(data, "volume") or "").strip()
     volume = parse_ascii_int(volume_text, _MAX_VOLUME)
-    return MagnetarVolumeUpdate(muted=mute_text == "true", volume=volume)
+    return MagnetarVolumeUpdate(muted=_MUTE_TEXT_TO_STATE.get(mute_text), volume=volume)
 
 
 def _parse_push_message(xml_text: str) -> MagnetarPushEvent | None:
@@ -404,8 +412,6 @@ class MagnetarClient(StreamingTcpClient[MagnetarPushEvent]):
             while reader is not None and self._connected:
                 try:
                     chunk = await reader.read(_READ_CHUNK_SIZE)
-                except asyncio.CancelledError:
-                    raise
                 except OSError:
                     _LOGGER.debug("Magnetar streaming connection lost")
                     self._mark_connection_lost()

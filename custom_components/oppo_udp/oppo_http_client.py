@@ -13,6 +13,7 @@ own telnet ``QTN``/``QTA``/``QTP`` queries.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from enum import Enum
 import logging
 from typing import TYPE_CHECKING
 
@@ -39,14 +40,25 @@ class OppoHttpMusicInfo:
     artist: str | None
 
 
-async def query_music_play_info(hass: HomeAssistant, host: str) -> OppoHttpMusicInfo | None:
+class HttpQueryError(Enum):
+    """Result of a query that got no HTTP reply."""
+
+    NO_REPLY = "no_reply"
+
+
+async def query_music_play_info(hass: HomeAssistant, host: str) -> OppoHttpMusicInfo | HttpQueryError | None:
     """Query the player's HTTP-436 JSON API for the currently playing track.
 
-    Returns None on any failure (a host that is not valid in a URL, timeout,
-    connection refused, malformed JSON, unexpected JSON shape) - firmware
-    support for this endpoint is only confirmed on BDP-103/105, so a player
-    that doesn't implement it must fail silently rather than break the
-    snapshot rebuild.
+    Does not raise for a network error, a timeout or a body that is not
+    JSON - firmware support for this endpoint is only confirmed on
+    BDP-103/105, so a player that doesn't implement it must fail silently
+    rather than break the snapshot rebuild. Other errors are not caught.
+
+    Returns ``HttpQueryError.NO_REPLY`` when no HTTP reply came (timeout,
+    connection refused or another network error), so the caller can stop
+    asking a player without this API. Returns None when a reply came that
+    holds no track metadata (malformed JSON, unexpected JSON shape), and for
+    a host that is not valid in a URL, where no request is sent.
     """
     session = async_get_clientsession(hass)
     try:
@@ -58,8 +70,11 @@ async def query_music_play_info(hass: HomeAssistant, host: str) -> OppoHttpMusic
     try:
         async with session.get(url, timeout=_REQUEST_TIMEOUT) as response:
             payload = await response.json(content_type=None)
-    except aiohttp.ClientError, TimeoutError, ValueError:
+    except aiohttp.ClientError, TimeoutError:
         _LOGGER.debug("Failed to query %s", url, exc_info=True)
+        return HttpQueryError.NO_REPLY
+    except ValueError:
+        _LOGGER.debug("Reply from %s is not JSON", url, exc_info=True)
         return None
     return parse_music_play_info(payload)
 

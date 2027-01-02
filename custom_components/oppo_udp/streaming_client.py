@@ -107,7 +107,9 @@ class StreamingTcpClient[EventT]:
 
         Use it only while the reader does not run: a running reader owns this
         state and clears it in ``_finalize_streaming_loop`` (see
-        ``_drop_connection``).
+        ``_drop_connection``). The exception is ``disconnect``: it also
+        calls this when its ``stop_streaming`` was cancelled, while the
+        reader can still shut down.
         """
         self._connected = False
         writer = self._writer

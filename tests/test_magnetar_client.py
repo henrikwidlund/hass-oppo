@@ -16,8 +16,11 @@ from custom_components.oppo_udp.magnetar_client import (
     MagnetarPowerOff,
     MagnetarPushEvent,
     MagnetarVolumeUpdate,
+    _build_magic_packet,
     _extract_message,
+    _parse_play_state,
     _parse_push_message,
+    _text,
     parse_mac,
 )
 from hypothesis import given, strategies as st
@@ -337,6 +340,25 @@ def test_parse_volume(text: str, volume: int | None) -> None:
     assert _parse_push_message(xml) == MagnetarVolumeUpdate(muted=True, volume=volume)
 
 
+@pytest.mark.parametrize(
+    ("mute_xml", "muted"),
+    [
+        ("<mute>true</mute>", True),
+        ("<mute> True </mute>", True),
+        ("<mute>false</mute>", False),
+        ("<mute>FALSE</mute>", False),
+        ("<mute>1</mute>", None),
+        ("<mute>on</mute>", None),
+        ("<mute></mute>", None),
+        ("", None),
+    ],
+)
+def test_parse_mute(mute_xml: str, muted: bool | None) -> None:
+    """Only "true" and "false", in any case, give a mute state; a missing or other value gives None."""
+    xml = f"<message><operation><cmd>UpdateVolume</cmd><data><volume>42</volume>{mute_xml}</data></operation></message>"
+    assert _parse_push_message(xml) == MagnetarVolumeUpdate(muted=muted, volume=42)
+
+
 def test_parse_failure_log_has_no_content(caplog: pytest.LogCaptureFixture) -> None:
     """A message that does not parse is logged without its text."""
     caplog.set_level(logging.DEBUG, logger=magnetar_client.__name__)
@@ -439,3 +461,192 @@ async def test_write_error_without_reader_tears_down() -> None:
     assert writer.closed
     assert client._writer is None
     assert not client.connected
+
+
+# --- Wake-on-LAN ---
+
+
+def test_magic_packet_bytes() -> None:
+    """The magic packet is 6 bytes 0xFF and then the MAC address 16 times."""
+    mac = bytes.fromhex("001122334455")
+    packet = _build_magic_packet(mac)
+    assert packet == bytes.fromhex("ffffffffffff" + "001122334455" * 16)
+    assert len(packet) == 102
+
+
+class FakeTransport:
+    """Datagram transport that records the sent packets and the close."""
+
+    def __init__(self) -> None:
+        """Start open with no packets and a send that works."""
+        self.sent: list[bytes] = []
+        self.closed = False
+        self.error: OSError | None = None
+
+    def sendto(self, data: bytes) -> None:
+        """Record the packet, or fail when an error is set."""
+        if self.error is not None:
+            raise self.error
+        self.sent.append(data)
+
+    def close(self) -> None:
+        """Record the close."""
+        self.closed = True
+
+
+class WolEndpoint:
+    """Replaces ``create_datagram_endpoint`` of the running loop."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Start with no calls and an endpoint that opens."""
+        self.transport = FakeTransport()
+        self.calls: list[dict[str, object]] = []
+        self.error: OSError | None = None
+        monkeypatch.setattr(asyncio.get_running_loop(), "create_datagram_endpoint", self.create)
+
+    async def create(self, protocol_factory: object, **kwargs: object) -> tuple[FakeTransport, None]:
+        """Record the arguments, then fail or return the fake transport."""
+        del protocol_factory
+        self.calls.append(kwargs)
+        if self.error is not None:
+            raise self.error
+        return self.transport, None
+
+
+async def test_wake_on_lan_broadcasts_magic_packet(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Wake-on-LAN sends one magic packet for the MAC address as a broadcast to port 9 and closes the socket."""
+    endpoint = WolEndpoint(monkeypatch)
+    client = MagnetarClient("192.0.2.1", "00:11:22:33:44:55")
+    assert await client.send_wake_on_lan()
+    assert endpoint.calls == [{"remote_addr": ("255.255.255.255", 9), "allow_broadcast": True}]
+    assert endpoint.transport.sent == [bytes.fromhex("ffffffffffff" + "001122334455" * 16)]
+    assert endpoint.transport.closed
+
+
+async def test_wake_on_lan_with_bad_mac_sends_nothing(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A MAC address that does not parse gives False and a warning, and opens no socket."""
+    caplog.set_level(logging.WARNING, logger=magnetar_client.__name__)
+    endpoint = WolEndpoint(monkeypatch)
+    client = MagnetarClient("192.0.2.1", "00:11:22")
+    assert not await client.send_wake_on_lan()
+    assert endpoint.calls == []
+    assert [record.getMessage() for record in caplog.records] == [
+        "Cannot send Wake-on-LAN: malformed MAC address '00:11:22'"
+    ]
+
+
+async def test_wake_on_lan_socket_error_gives_false(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An error while the socket opens gives False."""
+    endpoint = WolEndpoint(monkeypatch)
+    endpoint.error = OSError(101, "Network is unreachable")
+    client = MagnetarClient("192.0.2.1", "00:11:22:33:44:55")
+    assert not await client.send_wake_on_lan()
+    assert endpoint.transport.sent == []
+
+
+async def test_wake_on_lan_send_error_closes_socket(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An error while the packet is sent gives False and still closes the socket."""
+    endpoint = WolEndpoint(monkeypatch)
+    endpoint.transport.error = OSError(101, "Network is unreachable")
+    client = MagnetarClient("192.0.2.1", "00:11:22:33:44:55")
+    assert not await client.send_wake_on_lan()
+    assert endpoint.transport.closed
+
+
+# --- Push message fields ---
+
+
+@pytest.mark.parametrize("body", ["<cmd>SyntheticPowerOff</cmd>", "<cmd>SyntheticPowerOff</cmd><data></data>"])
+def test_synthetic_power_off_message(body: str) -> None:
+    """The SyntheticPowerOff command gives a power-off event, with or without a data element."""
+    xml = f"<message><from>proxy</from><operation>{body}</operation></message>"
+    assert _parse_push_message(xml) == MagnetarPowerOff()
+    assert feed(xml.encode(), [12]) == [MagnetarPowerOff()]
+
+
+@pytest.mark.parametrize(
+    ("wire", "text"),
+    [
+        ("plain", "plain"),
+        # The player escapes twice.
+        ("Tom &amp;amp; Jerry", "Tom & Jerry"),
+        ("a &amp;lt; b &amp;gt; c", "a < b > c"),
+        ("&amp;quot;Live&amp;quot;", '"Live"'),
+        # Text that is escaped once gives the same result.
+        ("Tom &amp; Jerry", "Tom & Jerry"),
+        ("a &lt; b", "a < b"),
+        # Decoded text that looks like an entity is changed too.
+        ("&amp;not", "\u00ac"),
+    ],
+)
+def test_text_unescapes_player_text(wire: str, text: str) -> None:
+    """Element text is unescaped once more after the XML parser, as the player escapes it twice."""
+    data = magnetar_client.DefusedET.fromstring(f"<data><title>{wire}</title></data>")
+    assert _text(data, "title") == text
+
+
+@pytest.mark.parametrize("xml", ["<data><title></title></data>", "<data><title/></data>", "<data></data>"])
+def test_text_empty_or_missing_element_gives_none(xml: str) -> None:
+    """An empty or missing element gives None."""
+    assert _text(magnetar_client.DefusedET.fromstring(xml), "title") is None
+
+
+# Fields of a play state that are children of the ``<data>`` element.
+DATA_FIELDS = ["state", "curr_idx", "total_count", "curr_time", "total_time", "repeat_mode"]
+# Fields of a play state that are children of the ``<media>`` element.
+MEDIA_FIELDS = [
+    "track_title",
+    "channel",
+    "frequency",
+    "disc_artist",
+    "disc_title",
+    "file_name",
+    "hdr",
+    "four_k",
+    "color_space",
+    "deep_color",
+    "frame_rate",
+    "artist",
+    "title",
+]
+
+
+def test_parse_play_state_maps_every_field() -> None:
+    """Each data and media element goes to the field with the same name, and the media type to ``media_type``."""
+    data_xml = "".join(f"<{name}>data {name}</{name}>" for name in DATA_FIELDS)
+    media_xml = "".join(f"<{name}>media {name}</{name}>" for name in MEDIA_FIELDS)
+    data = magnetar_client.DefusedET.fromstring(f'<data>{data_xml}<media type="sacd">{media_xml}</media></data>')
+    assert _parse_play_state(data) == MagnetarPlayState(
+        media_type="sacd",
+        **{name: f"data {name}" for name in DATA_FIELDS},
+        **{name: f"media {name}" for name in MEDIA_FIELDS},
+    )
+
+
+def test_parse_play_state_reads_media_fields_only_in_media() -> None:
+    """A media field outside the media element, and a data field inside it, are not read."""
+    data = magnetar_client.DefusedET.fromstring(
+        '<data><title>Outside</title><media type="audio"><state>playing</state></media></data>'
+    )
+    state = _parse_play_state(data)
+    assert state is not None
+    assert state.title is None
+    assert state.state == ""
+
+
+def test_parse_play_state_without_fields_gives_empty_values() -> None:
+    """A play state with only a media type has empty text in the data fields and None in the media fields."""
+    data = magnetar_client.DefusedET.fromstring('<data><media type="cd"/></data>')
+    assert _parse_play_state(data) == MagnetarPlayState(
+        media_type="cd", state="", curr_idx="", total_count="", curr_time="", total_time="", repeat_mode=""
+    )
+
+
+@pytest.mark.parametrize(
+    "xml", ["<data><state>playing</state></data>", "<data><media/></data>", '<data><media type=""/></data>']
+)
+def test_parse_play_state_without_media_type_gives_none(xml: str) -> None:
+    """A play state without a media element or without a media type is dropped."""
+    assert _parse_play_state(magnetar_client.DefusedET.fromstring(xml)) is None

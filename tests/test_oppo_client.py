@@ -6,11 +6,17 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import TYPE_CHECKING, cast, override
+from typing import TYPE_CHECKING, NamedTuple, cast, override
 
 from custom_components.oppo_udp import oppo_client
-from custom_components.oppo_udp.oppo_client import OppoClient, enable_tcp_keepalive, match_reply, set_socket_options
-from hypothesis import given, strategies as st
+from custom_components.oppo_udp.oppo_client import (
+    OppoClient,
+    RepeatMode,
+    enable_tcp_keepalive,
+    match_reply,
+    set_socket_options,
+)
+from hypothesis import given, settings, strategies as st
 import pytest
 
 if TYPE_CHECKING:
@@ -475,17 +481,19 @@ def test_parse_time(text: str | None, seconds: int | None) -> None:
         ("@OK 100", (100, False)),
         ("@OK 0", (0, False)),
         ("@OK MUTE", (None, True)),
-        ("@OK \u0664\u0662", (None, False)),
-        ("@OK 101", (None, False)),
-        ("@OK 1000", (None, False)),
-        ("@OK -1", (None, False)),
-        (None, (None, False)),
+        ("@OK \u0664\u0662", (None, None)),
+        ("@OK 101", (None, None)),
+        ("@OK 1000", (None, None)),
+        ("@OK -1", (None, None)),
+        ("@OK", (None, None)),
+        ("@ER INVALID", (None, None)),
+        (None, (None, None)),
     ],
 )
 async def test_query_volume(
-    monkeypatch: pytest.MonkeyPatch, reply: str | None, result: tuple[int | None, bool]
+    monkeypatch: pytest.MonkeyPatch, reply: str | None, result: tuple[int | None, bool | None]
 ) -> None:
-    """The volume is up to 3 ASCII digits; other text gives no volume."""
+    """The volume is up to 3 ASCII digits; other text, an error reply or no reply gives no volume and no mute state."""
     client = OppoClient("192.0.2.1")
 
     async def send_command(command: str) -> str | None:
@@ -517,8 +525,487 @@ def test_parse_time_never_raises(text: str) -> None:
         ("@UVL 101", ("unknown", "UVL 101")),
         ("@UVL \u0664\u0662", ("unknown", "UVL \u0664\u0662")),
         ("@UVL 1000", ("unknown", "UVL 1000")),
+        ("@UPW 1", ("power", "on")),
+        ("@UPW 0", ("power", "off")),
+        ("@UPW 2", ("unknown", "UPW 2")),
+        ("@UPW ON", ("unknown", "UPW ON")),
+        ("@U3D 3D", ("three_d", "3d")),
+        ("@U3D 2D", ("three_d", "2d")),
+        ("@U3D 3d", ("unknown", "U3D 3d")),
+        ("@U3D XX", ("unknown", "U3D XX")),
+        ("@UAR 16WW", ("aspect_ratio", "16WW")),
     ],
 )
 def test_parse_streaming_frame(frame: str, event: tuple[str, str]) -> None:
-    """Playback and disc type updates map to their values."""
+    """Status updates map to their values; a value that is not valid for its code gives an unknown event."""
     assert OppoClient("192.0.2.1")._parse_streaming_frame(frame) == event
+
+
+def reply_with(monkeypatch: pytest.MonkeyPatch, reply: str | None) -> tuple[OppoClient, list[str]]:
+    """Return a client that answers each command with ``reply``, and the list of sent commands."""
+    client = OppoClient("192.0.2.1")
+    sent: list[str] = []
+
+    async def send_command(command: str) -> str | None:
+        sent.append(command)
+        return reply
+
+    monkeypatch.setattr(client, "_send_command", send_command)
+    return client, sent
+
+
+@pytest.mark.parametrize(
+    ("reply", "result"),
+    [
+        ("@OK 3D", "3d"),
+        ("@OK 2D", "2d"),
+        ("@OK 3d", "3d"),
+        ("@OK OFF", None),
+        ("@OK", None),
+        ("@ER INVALID", None),
+        (None, None),
+    ],
+)
+async def test_query_three_d_status(monkeypatch: pytest.MonkeyPatch, reply: str | None, result: str | None) -> None:
+    """Only a 3D or 2D reply, in any case, gives a 3D status."""
+    client, sent = reply_with(monkeypatch, reply)
+    assert await client.query_three_d_status() == result
+    assert sent == ["Q3D"]
+
+
+@pytest.mark.parametrize(
+    ("reply", "accepted"),
+    [
+        ("@OK", True),
+        ("@OK PLAY", True),
+        ("@ER INVALID", False),
+        ("@ER @OK", False),
+        (None, False),
+    ],
+)
+async def test_send_ok(monkeypatch: pytest.MonkeyPatch, reply: str | None, accepted: bool) -> None:
+    """A command is accepted only when its reply starts with the OK mark."""
+    client, sent = reply_with(monkeypatch, reply)
+    assert await client._send_ok("STP") is accepted
+    assert await client.stop() is accepted
+    assert sent == ["STP", "STP"]
+
+
+@pytest.mark.parametrize(
+    ("reply", "raw"),
+    [("@OK 1 HDMI-IN", "1 HDMI-IN"), ("@OK 9 OTHER", "9 OTHER"), ("@ER INVALID", None), (None, None)],
+)
+async def test_query_input_source(monkeypatch: pytest.MonkeyPatch, reply: str | None, raw: str | None) -> None:
+    """The input source query gives the raw reply text, or None for an error reply or no reply."""
+    client, sent = reply_with(monkeypatch, reply)
+    assert await client.query_input_source() == raw
+    assert sent == ["QIS"]
+
+
+# --- Status update frames ---
+
+# Status update code and event name of each update whose value is passed on as it is.
+PLAIN_VALUE_EVENTS = [
+    ("UTC", "time_code"),
+    ("UAT", "audio_type"),
+    ("UST", "subtitle_type"),
+    ("UIS", "input_source"),
+    ("UVO", "video_resolution"),
+    ("UAR", "aspect_ratio"),
+]
+EVENT_NAMES = {
+    "unknown",
+    "power",
+    "playback",
+    "volume",
+    "disc_type",
+    "three_d",
+    *(name for _, name in PLAIN_VALUE_EVENTS),
+}
+
+
+@pytest.mark.parametrize(("code", "name"), PLAIN_VALUE_EVENTS)
+def test_parse_streaming_frame_plain_value_event(code: str, name: str) -> None:
+    """A plain value update gives its event name and the whole value, spaces included."""
+    value = "001 002 E 00:01:02"
+    assert OppoClient("192.0.2.1")._parse_streaming_frame(f"@{code} {value}") == (name, value)
+
+
+def test_plain_value_event_table_is_tested() -> None:
+    """The test table names every plain value update of the client."""
+    assert dict(PLAIN_VALUE_EVENTS) == oppo_client._PLAIN_VALUE_EVENTS
+
+
+@pytest.mark.parametrize("frame", ["", "@", "@UPW", "@UPW ", "@UPW1", "@UPW1 2", "@UP 1 2", "UPW 1 ", "#UPW 1"])
+def test_parse_streaming_frame_short_or_malformed_frame(frame: str) -> None:
+    """A frame without "@", a 3-letter code, a space and a value is no event."""
+    assert OppoClient("192.0.2.1")._parse_streaming_frame(frame) is None
+
+
+@pytest.mark.parametrize(
+    ("frame", "event"),
+    [("@XYZ 12", ("unknown", "XYZ 12")), ("@UXX 1", ("unknown", "UXX 1")), ("@QPW OK ON", ("unknown", "QPW OK ON"))],
+)
+def test_parse_streaming_frame_unknown_code(frame: str, event: tuple[str, str]) -> None:
+    """A frame with an unknown code, also a late command reply, gives an unknown event with code and value."""
+    assert OppoClient("192.0.2.1")._parse_streaming_frame(frame) == event
+
+
+FRAME_BYTES = st.one_of(
+    st.binary(max_size=40),
+    st.tuples(
+        st.sampled_from(
+            [b"@UPW ", b"@UPL ", b"@UVL ", b"@UDT ", b"@U3D ", b"@UTC ", b"@QPW OK ", b"@QPW ER ", b"@OK ", b"OK "]
+        ),
+        st.binary(max_size=16),
+    ).map(b"".join),
+)
+
+
+FRAME_TEXT = st.one_of(
+    st.text(max_size=20),
+    st.tuples(
+        st.sampled_from(["@UPW ", "@U3D ", "@UPL ", "@UVL ", "@UDT ", "@UTC ", "@QPW "]),
+        st.one_of(st.text(max_size=8), st.sampled_from(["0", "1", "2", "ON", "OFF", "3D", "2D", "3d", "2d", " 1"])),
+    ).map("".join),
+)
+
+
+# The only frames that give a power or a 3D event, and that event.
+EXACT_VALUE_FRAMES = {
+    "@UPW 1": ("power", "on"),
+    "@UPW 0": ("power", "off"),
+    "@U3D 3D": ("three_d", "3d"),
+    "@U3D 2D": ("three_d", "2d"),
+}
+
+
+@given(FRAME_TEXT)
+def test_parse_streaming_frame_never_raises(frame: str) -> None:
+    """Any text gives None or an event; only the four exact power and 3D frames give a power or a 3D event."""
+    event = OppoClient("192.0.2.1")._parse_streaming_frame(frame)
+    if (expected := EXACT_VALUE_FRAMES.get(frame)) is not None:
+        assert event == expected
+        return
+    if event is None:
+        return
+    name, value = event
+    assert name in EVENT_NAMES
+    assert name not in ("power", "three_d")
+    assert isinstance(value, str)
+
+
+async def handle_frame(data: bytes, pending_code: str | None) -> tuple[list[tuple[str, str]], bool, str | None]:
+    """Give one frame to the frame handler of a client.
+
+    With ``pending_code``, a command with that code waits for its reply. Returns the queued events,
+    whether the waiting command got a reply, and that reply.
+    """
+    client = OppoClient("192.0.2.1")
+    events: list[tuple[str, str]] = []
+
+    def collect(event: tuple[str, str]) -> None:
+        events.append(event)
+
+    client._enqueue_streaming_event = collect
+    future: asyncio.Future[str | None] = asyncio.get_running_loop().create_future()
+    if pending_code is not None:
+        client._pending_response = future
+        client._pending_code = pending_code
+    client._handle_streaming_frame(data)
+    return events, future.done(), future.result() if future.done() else None
+
+
+@given(data=FRAME_BYTES, pending_code=st.none() | CODES)
+# Each example runs an event loop, which can take more than the default 200 ms.
+@settings(deadline=None)
+def test_handle_streaming_frame_never_raises(data: bytes, pending_code: str | None) -> None:
+    """Any bytes give at most one event with a known name, or the reply of the waiting command, never both."""
+    events, answered, reply = asyncio.run(handle_frame(data, pending_code))
+    assert len(events) <= 1
+    assert all(name in EVENT_NAMES for name, _ in events)
+    if answered:
+        assert pending_code is not None
+        assert reply is not None
+        assert reply.startswith(("@OK", "@ER"))
+        assert events == []
+    if not data.strip():
+        assert events == []
+        assert not answered
+
+
+# --- Command framing ---
+
+
+@pytest.mark.parametrize(("remote", "wire"), [(True, b"REMOTE SVL 50"), (False, b"#SVL 50\r")])
+def test_frame_command(remote: bool, wire: bytes) -> None:
+    """Pre-20X framing is "REMOTE " and the command with no CR; UDP-20X framing is "#", the command and a CR."""
+    assert OppoClient("192.0.2.1", use_remote_framing=remote)._frame_command("SVL 50") == wire
+
+
+async def test_remote_framing_command_is_written_and_answered() -> None:
+    """A client with pre-20X framing writes the REMOTE form and reads the reply as usual."""
+    reader = asyncio.StreamReader()
+    writer = FakeWriter()
+    client = OppoClient("192.0.2.1", use_remote_framing=True)
+    client._reader = reader
+    client._writer = cast("asyncio.StreamWriter", writer)
+    client._connected = True
+    reader.feed_data(b"@QPW OK ON\r")
+    assert await client._send_command("QPW") == "@OK ON"
+    assert bytes(writer.data) == b"REMOTE QPW"
+
+
+# --- Replies and status updates split across reads ---
+
+
+async def spin(rounds: int) -> None:
+    """Let other tasks run."""
+    for _ in range(rounds):
+        await asyncio.sleep(0)
+
+
+class Exchange(NamedTuple):
+    """One command with the bytes the player sends while it waits."""
+
+    code: str
+    # The reply that the command must return.
+    reply: str
+    stream: bytes
+    # The events of the status updates in ``stream``, in order.
+    events: list[tuple[str, str]]
+
+
+_QUERY_CODES = st.sampled_from(["QPW", "QPL", "QVL", "QDT", "QIS", "QHD"])
+_REPLY_VALUES = st.text(alphabet="ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-", min_size=1, max_size=8)
+_STATUS_UPDATES = st.sampled_from(
+    [
+        ("@UPW 1", ("power", "on")),
+        ("@UPL PLAY", ("playback", "play")),
+        ("@UVL 042", ("volume", "42")),
+        ("@UDT CDDA", ("disc_type", "cdda")),
+        ("@UTC 001 002 E 00:01:02", ("time_code", "001 002 E 00:01:02")),
+    ]
+)
+
+
+@st.composite
+def exchanges(draw: st.DrawFn) -> list[Exchange]:
+    """Return commands, each with status updates, a reply to another command and then its own reply."""
+    plan: list[Exchange] = []
+    for _ in range(draw(st.integers(min_value=1, max_value=4))):
+        code = draw(_QUERY_CODES)
+        value = draw(_REPLY_VALUES)
+        before = draw(st.lists(_STATUS_UPDATES, max_size=2))
+        after = draw(st.lists(_STATUS_UPDATES, max_size=2))
+        frames = [frame for frame, _ in before]
+        other = draw(_QUERY_CODES)
+        if other != code:
+            # A late reply to another command; the waiting command must not take it.
+            frames.append(f"@{other} OK {draw(_REPLY_VALUES)}")
+        frames.append(f"@{code} OK {value}")
+        frames.extend(frame for frame, _ in after)
+        stream = "".join(f"{frame}\r" for frame in frames).encode()
+        plan.append(Exchange(code, f"@OK {value}", stream, [event for _, event in (*before, *after)]))
+    return plan
+
+
+async def run_exchanges(plan: list[Exchange], cuts: list[list[int]]) -> None:
+    """Send each command on a streaming client and feed its stream split at the cut points."""
+    reader = asyncio.StreamReader()
+    client, writer = connected_client(reader)
+    events: list[tuple[str, str]] = []
+    await client.start_streaming(events.append)
+    for exchange, points in zip(plan, cuts, strict=True):
+        command = asyncio.create_task(client._send_command(exchange.code))
+        await spin(2)
+        # The command is written and waits for the reader.
+        assert client._pending_code == exchange.code
+        last = 0
+        for cut in [*sorted(points), len(exchange.stream)]:
+            reader.feed_data(exchange.stream[last:cut])
+            last = cut
+            await spin(4)
+        assert command.done()
+        assert command.result() == exchange.reply
+    await spin(4)
+    assert events == [event for exchange in plan for event in exchange.events]
+    assert bytes(writer.data) == "".join(f"#{exchange.code}\r" for exchange in plan).encode()
+    await client.stop_streaming()
+
+
+@given(data=st.data(), plan=exchanges())
+# Each example runs two event loops, which can take more than the default 200 ms.
+@settings(deadline=None)
+def test_split_points_do_not_change_replies_and_events(data: st.DataObject, plan: list[Exchange]) -> None:
+    """Each command gets its own reply and each status update gives its event, wherever the stream is split."""
+    cuts = [
+        data.draw(st.lists(st.integers(min_value=0, max_value=len(exchange.stream)), max_size=6)) for exchange in plan
+    ]
+    with pytest.MonkeyPatch.context() as patch:
+        # No wait between two commands.
+        patch.setattr(oppo_client, "COMMAND_INTERVAL", 0.0)
+        asyncio.run(run_exchanges(plan, cuts))
+        asyncio.run(run_exchanges(plan, [list(range(len(exchange.stream))) for exchange in plan]))
+
+
+# --- Connect retry ---
+
+
+class Connector:
+    """Replaces ``asyncio.open_connection`` and ``asyncio.sleep`` as the client module sees them."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, errors: list[OSError | None]) -> None:
+        """Fail each attempt that has an error in ``errors``; None lets the attempt work."""
+        self.errors = errors
+        self.attempts: list[tuple[str, int]] = []
+        self.delays: list[float] = []
+        self.reader = asyncio.StreamReader()
+        self.writer = FakeWriter()
+        self.streams = (self.reader, cast("asyncio.StreamWriter", self.writer))
+        monkeypatch.setattr(oppo_client.asyncio, "open_connection", self.open_connection)
+        monkeypatch.setattr(oppo_client.asyncio, "sleep", self.sleep)
+
+    async def open_connection(self, host: str, port: int) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        """Record the attempt, then fail or return the fake streams."""
+        error = self.errors[len(self.attempts)]
+        self.attempts.append((host, port))
+        if error is not None:
+            raise error
+        return self.streams
+
+    async def sleep(self, delay: float) -> None:
+        """Record the delay and do not wait."""
+        self.delays.append(delay)
+
+
+async def test_do_connect_first_attempt_works_without_wait(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A connect that works at once makes one attempt and does not wait."""
+    connector = Connector(monkeypatch, [None])
+    client = OppoClient("192.0.2.1", 1234)
+    assert await client._do_connect() == connector.streams
+    assert connector.attempts == [("192.0.2.1", 1234)]
+    assert connector.delays == []
+
+
+@pytest.mark.parametrize("error", [ConnectionRefusedError(111, "Connection refused"), TimeoutError()])
+async def test_do_connect_retries_once_after_error(monkeypatch: pytest.MonkeyPatch, error: OSError) -> None:
+    """A first attempt that fails, also with a timeout, is tried once more after 500 ms."""
+    connector = Connector(monkeypatch, [error, None])
+    client = OppoClient("192.0.2.1", 1234)
+    assert await client._do_connect() == connector.streams
+    assert connector.attempts == [("192.0.2.1", 1234), ("192.0.2.1", 1234)]
+    assert connector.delays == [0.5]
+
+
+async def test_do_connect_raises_error_of_second_attempt(monkeypatch: pytest.MonkeyPatch) -> None:
+    """When both attempts fail, the error of the second one is raised and no third attempt is made."""
+    second = OSError(113, "No route to host")
+    connector = Connector(monkeypatch, [ConnectionRefusedError(111, "Connection refused"), second])
+    client = OppoClient("192.0.2.1")
+    with pytest.raises(OSError, match="No route to host") as raised:
+        await client._do_connect()
+    assert raised.value is second
+    assert len(connector.attempts) == 2
+    assert connector.delays == [0.5]
+
+
+async def test_open_connection_fails_after_two_failed_attempts(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Two failed attempts give a failed open with no connection state."""
+    connector = Connector(monkeypatch, [ConnectionRefusedError(), ConnectionRefusedError()])
+    client = OppoClient("192.0.2.1")
+    assert not await client._open_connection()
+    assert len(connector.attempts) == 2
+    assert not client.connected
+    assert client._reader is None
+    assert client._writer is None
+
+
+async def test_open_connection_works_on_second_attempt(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A second attempt that works gives an open connection."""
+    connector = Connector(monkeypatch, [ConnectionRefusedError(), None])
+    client = OppoClient("192.0.2.1")
+    assert await client._open_connection()
+    assert client.connected
+    assert client._reader is connector.reader
+    assert not connector.writer.closed
+
+
+# --- Reply parsing ---
+
+
+@pytest.mark.parametrize(
+    ("response", "value"),
+    [
+        ("@OK", ""),
+        ("@OK ", ""),
+        ("@OK ON", "ON"),
+        ("@OK 1 HDMI-IN", "1 HDMI-IN"),
+        ("@ER INVALID", None),
+        ("@ER OK", None),
+        ("OK ON", None),
+        ("", None),
+        (None, None),
+    ],
+)
+def test_parse_ok_response(response: str | None, value: str | None) -> None:
+    """An OK reply gives the text after the OK mark; an error reply, other text or no reply gives None."""
+    assert OppoClient._parse_ok_response(response) == value
+
+
+@pytest.mark.parametrize(
+    ("reply", "mode"),
+    [
+        ("@OK 00 Off", RepeatMode.OFF),
+        ("@OK 01 Repeat One", RepeatMode.CHAPTER),
+        ("@OK 02 Repeat Chapter", RepeatMode.CHAPTER),
+        ("@OK 03 Repeat All", RepeatMode.ALL),
+        ("@OK 04 Repeat Title", RepeatMode.TITLE),
+        ("@OK 05 Shuffle", RepeatMode.SHUFFLE),
+        ("@OK 06 Random", RepeatMode.RANDOM),
+        ("@OK 07 Other", RepeatMode.UNKNOWN),
+        ("@OK", RepeatMode.UNKNOWN),
+        ("@ER INVALID", RepeatMode.UNKNOWN),
+        (None, RepeatMode.UNKNOWN),
+    ],
+)
+async def test_query_repeat_mode(monkeypatch: pytest.MonkeyPatch, reply: str | None, mode: RepeatMode) -> None:
+    """Each QRP reply maps to its repeat mode; other text, an error reply or no reply gives UNKNOWN."""
+    client, sent = reply_with(monkeypatch, reply)
+    assert await client.query_repeat_mode() == mode
+    assert sent == ["QRP"]
+
+
+@pytest.mark.parametrize(
+    ("mode", "arg"),
+    [
+        (RepeatMode.OFF, "OFF"),
+        (RepeatMode.CHAPTER, "CH"),
+        (RepeatMode.TITLE, "TT"),
+        (RepeatMode.ALL, "ALL"),
+        (RepeatMode.SHUFFLE, "SHF"),
+        (RepeatMode.RANDOM, "RND"),
+    ],
+)
+async def test_set_repeat_mode_sends_argument_and_maps_reply(
+    monkeypatch: pytest.MonkeyPatch, mode: RepeatMode, arg: str
+) -> None:
+    """Each repeat mode is sent as its SRP argument, and the reply with that argument gives the mode back."""
+    client, sent = reply_with(monkeypatch, f"@OK {arg}")
+    assert await client.set_repeat_mode(mode) == mode
+    assert sent == [f"SRP {arg}"]
+
+
+@pytest.mark.parametrize("reply", ["@OK XX", "@OK", "@ER INVALID", None])
+async def test_set_repeat_mode_other_reply_gives_unknown(monkeypatch: pytest.MonkeyPatch, reply: str | None) -> None:
+    """An SRP reply with other text, an error reply or no reply gives UNKNOWN."""
+    client, sent = reply_with(monkeypatch, reply)
+    assert await client.set_repeat_mode(RepeatMode.ALL) == RepeatMode.UNKNOWN
+    assert sent == ["SRP ALL"]
+
+
+async def test_set_repeat_mode_unknown_sends_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The UNKNOWN mode has no SRP argument, so no command is sent."""
+    client, sent = reply_with(monkeypatch, "@OK OFF")
+    assert await client.set_repeat_mode(RepeatMode.UNKNOWN) == RepeatMode.UNKNOWN
+    assert sent == []

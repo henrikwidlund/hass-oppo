@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 from dataclasses import dataclass, field, replace
 import logging
+from time import monotonic
 from typing import TYPE_CHECKING, Any, override
 
 from homeassistant.components.media_player import (
@@ -68,8 +69,8 @@ from .const import (
 )
 from .magnetar_client import MagnetarClient, MagnetarPlayState, MagnetarPushEvent, MagnetarVolumeUpdate
 from .oppo_client import DiscType, OppoClient, PlaybackStatus, PowerState, RepeatMode
-from .oppo_http_client import query_music_play_info
-from .parse_util import parse_ascii_int
+from .oppo_http_client import HttpQueryError, query_music_play_info
+from .parse_util import parse_ascii_int, parse_hhmmss
 from .streaming_client import ConnectResult
 from .task_util import cancel_and_wait, request_cancel
 
@@ -97,6 +98,25 @@ _SHORT_MOVIE_THRESHOLD_SECONDS = 300
 # A new position is written only when it differs by more than this from the
 # position that Home Assistant computes from the last written one.
 _POSITION_DRIFT_SECONDS = 2.0
+
+# Highest hours value accepted in the HH:MM:SS time of a status update or a
+# Magnetar push message.
+_MAX_HOURS = 999
+
+# Wait before the one extra rebuild after a rebuild that ran at the start of
+# an audio track (elapsed time 0), where the track details are not queried.
+_METADATA_RETRY_DELAY = 2.0
+
+# Pre-20X HTTP metadata: after this many queries in a row with no HTTP reply,
+# the query is skipped for the backoff time.
+_HTTP_FAILURE_LIMIT = 3
+_HTTP_BACKOFF_SECONDS = 600.0
+
+# Magnetar: how long an assumed ON state is kept after a power-on while no
+# push message confirms it. It covers three connect attempts: they start
+# ``_RECONNECT_INTERVAL`` after the end of the attempt before, and a failed
+# attempt takes up to the connect timeout (3 seconds).
+_MAGNETAR_POWER_ON_GRACE = 75.0
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Coroutine, Mapping, Set as AbstractSet
@@ -195,7 +215,38 @@ _QIS_REPLY_TO_SOURCE_NAME: dict[str, str] = {
     SRC_RESP_USB_AUDIO: USB_AUDIO,
 }
 
-_ACTIVE_PLAYBACK = frozenset({PlaybackStatus.PLAY, PlaybackStatus.PAUSE})
+# Playback states in which content is loaded: the player reports a position
+# and playback details. ``PLAYBACK_TO_STATE`` shows them as playing or paused.
+_ACTIVE_PLAYBACK = frozenset(
+    {
+        PlaybackStatus.PLAY,
+        PlaybackStatus.PAUSE,
+        PlaybackStatus.FAST_FORWARD,
+        PlaybackStatus.FAST_REWIND,
+        PlaybackStatus.SLOW_FORWARD,
+        PlaybackStatus.SLOW_REWIND,
+        PlaybackStatus.STEP,
+    }
+)
+# Playback value of a status update to its PlaybackStatus.
+_STREAMING_PLAYBACK_TO_STATUS: dict[str, PlaybackStatus] = {
+    "play": PlaybackStatus.PLAY,
+    "pause": PlaybackStatus.PAUSE,
+    "stop": PlaybackStatus.STOP,
+    "fast_forward": PlaybackStatus.FAST_FORWARD,
+    "fast_rewind": PlaybackStatus.FAST_REWIND,
+    "slow_forward": PlaybackStatus.SLOW_FORWARD,
+    "slow_rewind": PlaybackStatus.SLOW_REWIND,
+    "step": PlaybackStatus.STEP,
+    "home_menu": PlaybackStatus.HOME_MENU,
+    "media_center": PlaybackStatus.MEDIA_CENTER,
+    "screen_saver": PlaybackStatus.SCREEN_SAVER,
+    "disc_menu": PlaybackStatus.DISC_MENU,
+    "no_disc": PlaybackStatus.NO_DISC,
+    "loading": PlaybackStatus.LOADING,
+    "open": PlaybackStatus.OPEN,
+    "close": PlaybackStatus.CLOSE,
+}
 
 # DiscType is a StrEnum, so these sets also match the plain strings that
 # status updates give.
@@ -223,23 +274,6 @@ _MAGNETAR_STATE_TO_PLAYBACK = {
     "pause": PlaybackStatus.PAUSE,
     "stop": PlaybackStatus.STOP,
 }
-
-
-def _parse_hhmmss(time_str: str) -> int | None:
-    """Parse HH:MM:SS to seconds.
-
-    Return None unless the hours are 0 to 999 and the minutes and seconds
-    are 0 to 59, each in ASCII digits.
-    """
-    parts = time_str.split(":")
-    if len(parts) != 3:
-        return None
-    hours = parse_ascii_int(parts[0], 999)
-    minutes = parse_ascii_int(parts[1], 59)
-    seconds = parse_ascii_int(parts[2], 59)
-    if hours is None or minutes is None or seconds is None:
-        return None
-    return hours * 3600 + minutes * 60 + seconds
 
 
 def _position_is_current(
@@ -571,6 +605,13 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
         self._reconnect_scheduler: _ReconnectScheduler | None = None
         self._rebuild_in_progress = False
         self._rebuild_pending = False
+        # Waits, then runs the one extra rebuild after a rebuild at the start
+        # of an audio track. None while it does not wait.
+        self._metadata_retry_task: asyncio.Task[None] | None = None
+        # Pre-20X HTTP metadata: queries in a row with no HTTP reply, and the
+        # ``monotonic()`` time until which the query is skipped.
+        self._http_failures = 0
+        self._http_skip_until: float | None = None
         # Title/chapter from the most recent @UTC frame, for detecting the
         # content change that warrants a metadata rebuild. Kept off ``_snapshot``
         # so a rebuild's atomic swap can't reset it - that would make the next
@@ -615,7 +656,7 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
         }
         self._source_map = source_maps.get(model, {})
         self._source_list = list(self._source_map.keys())
-        # Only UDP-20X players support the aspect-ratio/3D/HDR/track-metadata
+        # Only UDP-20X players support the aspect-ratio/3D/HDR/track-metadata queries.
         self._supports_full_metadata = model in _FULL_METADATA_MODELS
         # Pre-20X players expose track title/album/artist via their own
         # HTTP-436 JSON API instead (no equivalent telnet query exists).
@@ -842,6 +883,11 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
         if await self._client.connect() is ConnectResult.FAILED:
             return
 
+        # A new session asks the HTTP API again. ``_reset_session_state``
+        # does not run before every attempt: an attempt that ends with no
+        # reader is tried again without a disconnect. Reset before the first
+        # read, so a query of that read with no reply counts.
+        self._reset_http_backoff()
         # Query initial state
         await self._fetch_initial_state()
         if not self._client.connected:
@@ -922,15 +968,21 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
         snapshot.playback_status = await self._client.query_playback_status()
 
         volume, muted = await self._client.query_volume()
-        snapshot.is_muted = muted
-        if volume is not None:
-            snapshot.volume_level = volume / 100.0
+        if muted is None:
+            # QVL failed: keep the last known mute state and volume level.
+            last = self._snapshot
+            snapshot.is_muted = last.is_muted
+            snapshot.volume_level = last.volume_level
+        else:
+            snapshot.is_muted = muted
+            if volume is not None:
+                snapshot.volume_level = volume / 100.0
 
         # BDP-83/93/95 have no input-source query (QIS). Skip it so we don't
         # send an unsupported command that the player may not answer (which
         # would stall the rebuild until the command times out).
         if self._source_map:
-            _, raw = await self._client.query_input_source()
+            raw = await self._client.query_input_source()
             if raw:
                 snapshot.current_source = self._map_input_source_response(raw)
 
@@ -940,9 +992,10 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
         # not just during active playback.
         snapshot.video_resolution = await self._client.query_hdmi_resolution()
 
-        # Only poll active playback details (and repeat/HDR) if actually
-        # playing/paused with a known disc type - querying repeat or playback
-        # sensors at the home menu can return stale or error responses.
+        # Only poll active playback details (and repeat/HDR) if content is
+        # loaded (see ``_ACTIVE_PLAYBACK``) with a known disc type - querying
+        # repeat or playback sensors at the home menu can return stale or
+        # error responses.
         if snapshot.playback_status in _ACTIVE_PLAYBACK and snapshot.disc_type not in _NO_DETAILS_DISC_TYPES:
             await self._populate_active_playback(snapshot)
 
@@ -971,8 +1024,10 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
         if elapsed is not None and remaining is not None:
             snapshot.media_duration = elapsed + remaining
 
-        # If elapsed is 0, we're likely at a title/menu screen - querying
-        # further details can produce errors and lock up the player.
+        # With no elapsed or remaining time (None or 0), we're likely at a
+        # title/menu screen - querying further details can produce errors
+        # and lock up the player. An audio track also starts at 0; see
+        # ``_needs_metadata_retry``.
         if not elapsed or not remaining:
             return
 
@@ -985,11 +1040,7 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
             snapshot.media_album = await self._client.query_track_album()
             snapshot.media_artist = await self._client.query_track_performer()
         elif not is_movie and self._supports_http_metadata:
-            info = await query_music_play_info(self.hass, self._client.host)
-            if info is not None:
-                snapshot.media_title = info.title
-                snapshot.media_album = info.album
-                snapshot.media_artist = info.artist
+            await self._populate_http_metadata(snapshot)
 
         # Audio type (always available during active playback)
         snapshot.audio_type = await self._client.query_audio_type()
@@ -1024,6 +1075,39 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
         if snapshot.disc_type == DiscType.ULTRA_HD_BLURAY:
             snapshot.hdr_status = await self._client.query_hdr_status()
 
+    async def _populate_http_metadata(self, snapshot: _Snapshot) -> None:
+        """Set title, album and artist from the HTTP API of a pre-20X player.
+
+        A player without this API costs the request timeout on each query.
+        After ``_HTTP_FAILURE_LIMIT`` queries in a row with no HTTP reply,
+        the query is skipped for ``_HTTP_BACKOFF_SECONDS``. After that time,
+        each further query with no reply starts the skip time again. Any
+        HTTP reply, also one without metadata, resets the count.
+        """
+        if (skip_until := self._http_skip_until) is not None:
+            if monotonic() < skip_until:
+                return
+            self._http_skip_until = None
+        info = await query_music_play_info(self.hass, self._client.host)
+        if info is HttpQueryError.NO_REPLY:
+            self._http_failures += 1
+            if self._http_failures >= _HTTP_FAILURE_LIMIT:
+                _LOGGER.debug(
+                    "No reply from the HTTP API of %s, skip it for %d seconds", self._client.host, _HTTP_BACKOFF_SECONDS
+                )
+                self._http_skip_until = monotonic() + _HTTP_BACKOFF_SECONDS
+            return
+        self._http_failures = 0
+        if info is not None:
+            snapshot.media_title = info.title
+            snapshot.media_album = info.album
+            snapshot.media_artist = info.artist
+
+    def _reset_http_backoff(self) -> None:
+        """Forget the HTTP queries with no reply, so the next rebuild queries again."""
+        self._http_failures = 0
+        self._http_skip_until = None
+
     @callback
     def _handle_disconnect(self) -> None:
         """Handle connection loss - mark unavailable and schedule reconnect."""
@@ -1047,10 +1131,12 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
         self._snapshot = _Snapshot()
         self._reset_progress_cursor()
         self._stop_poll()
+        self._cancel_metadata_retry()
         self._rebuild_pending = False
         self._status_seen = False
         self._svl_ignored = False
         self._sis_ignored = False
+        self._reset_http_backoff()
         if self._artwork is not None:
             self._artwork.reset()
 
@@ -1212,20 +1298,44 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
         scheduled, so the caller must not write it again.
         """
         if value == "on":
-            # Reset every field so any leftover from before the power
-            # cycle is gone while the rebuild runs. Write immediately so
-            # the UI reflects ON without waiting for the rebuild to land.
-            self._snapshot = _Snapshot(power_state=PowerState.ON)
-            self._reset_progress_cursor()
-            self.async_write_ha_state()
-            # The player only reliably accepts SVM while on. Catch the case where
-            # it was powered up externally and verbose mode might have been reverted.
-            self._schedule_ensure_verbose_mode()
-            self._schedule_rebuild_snapshot()
+            self._apply_power_on()
             return True
         self._snapshot = _Snapshot(power_state=PowerState.OFF)
         self._apply_power_off()
         return False
+
+    def _apply_power_on(self) -> None:
+        """Show the player as on with no other state, then send SVM and rebuild.
+
+        Used for a "power" on status update and for an accepted power-on
+        command that no read confirmed.
+        """
+        # Reset every field so any leftover from before the power
+        # cycle is gone while the rebuild runs. Write immediately so
+        # the UI reflects ON without waiting for the rebuild to land.
+        self._snapshot = _Snapshot(power_state=PowerState.ON)
+        self._reset_progress_cursor()
+        self.async_write_ha_state()
+        # The player only reliably accepts SVM while on. Catch the case where
+        # it was powered up externally and verbose mode might have been reverted.
+        self._schedule_ensure_verbose_mode()
+        self._schedule_rebuild_snapshot()
+
+    def _finish_power_on_command(self) -> None:
+        """Set the state after an accepted power-on command and the read that follows it.
+
+        When the snapshot is not on, no read confirmed the power-on, for
+        example on a player that is not polled. Without verbose mode no
+        "power" status update comes, so the power-on is applied here. PON
+        ACK means the player accepted the power-on, but it needs a short
+        grace period before it reliably honors SVM 3. The SVM send runs in
+        its own task, so the service call does not wait for this delay;
+        ``_ensure_verbose_mode`` waits before it sends the command.
+        """
+        if self._snapshot.power_state == PowerState.ON:
+            self._schedule_ensure_verbose_mode()
+        else:
+            self._apply_power_on()
 
     def _apply_volume_event(self, value: str) -> None:
         """Apply a "volume" status update: "mute" or a level."""
@@ -1256,8 +1366,10 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
         if not is_active:
             self._clear_playback_metadata()
         elif prev_status != self._snapshot.playback_status:
-            # Play <-> pause: Home Assistant moves the position only while
-            # playing, so write the last reported position with a new time stamp.
+            # A change between two active states, for example play <-> pause
+            # or play <-> fast forward, keeps the metadata. Home Assistant
+            # moves the position only while the state is playing, so write
+            # the last reported position with a new time stamp.
             snapshot = self._snapshot
             if snapshot.elapsed is not None:
                 self._set_media_position(snapshot, snapshot.elapsed)
@@ -1265,11 +1377,11 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
 
     @staticmethod
     def _is_active_playback(snapshot: _Snapshot) -> bool:
-        """True when the player is on and playing or paused."""
+        """True when the player is on and its playback status is in ``_ACTIVE_PLAYBACK``."""
         return snapshot.power_state == PowerState.ON and snapshot.playback_status in _ACTIVE_PLAYBACK
 
     def _is_uhd_active_playback(self) -> bool:
-        """True when a UHD Blu-Ray is actively playing/paused past the title screen.
+        """True when a UHD Blu-Ray is in active playback (``_ACTIVE_PLAYBACK``) past the title screen.
 
         Movies shorter than 300s are most likely a title screen - avoid
         querying HDR status as it could lock up the player if it's not in a
@@ -1418,13 +1530,53 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
         A request that arrives while a rebuild is in flight is not dropped -
         it sets a pending flag, and one additional rebuild is run when the
         current rebuild finishes so any state-invalidating event observed
-        mid-rebuild is still reflected in the final snapshot.
+        mid-rebuild is still reflected in the final snapshot. A request also
+        replaces a waiting metadata retry (``_schedule_metadata_retry``).
         """
+        self._cancel_metadata_retry()
         if self._rebuild_in_progress:
             self._rebuild_pending = True
             return
         self._rebuild_in_progress = True
         self._create_task(self._rebuild_snapshot(), "oppo_udp_rebuild_snapshot")
+
+    @staticmethod
+    def _needs_metadata_retry(snapshot: _Snapshot) -> bool:
+        """Return True when a rebuild read an audio track at elapsed time 0.
+
+        ``_populate_active_playback`` then did not query the track details,
+        so title, album and artist are empty.
+        """
+        return (
+            snapshot.elapsed == 0
+            and snapshot.disc_type in _AUDIO_DISC_TYPES
+            and snapshot.playback_status in _ACTIVE_PLAYBACK
+        )
+
+    def _schedule_metadata_retry(self) -> None:
+        """Start the wait for one extra rebuild, replacing a waiting one."""
+        self._cancel_metadata_retry()
+        self._metadata_retry_task = self._create_task(self._run_metadata_retry(), "oppo_udp_metadata_retry")
+
+    def _cancel_metadata_retry(self) -> None:
+        """Cancel a metadata retry that still waits. A retry rebuild that already runs goes on."""
+        request_cancel(self._metadata_retry_task)
+        self._metadata_retry_task = None
+
+    async def _run_metadata_retry(self) -> None:
+        """Wait ``_METADATA_RETRY_DELAY``, then run one rebuild that starts no further retry.
+
+        Does nothing when a rebuild runs or a poll is active at that time:
+        both read the track details themselves.
+        """
+        await asyncio.sleep(_METADATA_RETRY_DELAY)
+        # From here on a new rebuild request must not cancel this task: it
+        # sets the pending flag while the rebuild below runs.
+        self._metadata_retry_task = None
+        if self._rebuild_in_progress or self._poll_task is not None:
+            return
+        self._rebuild_in_progress = True
+        await self._rebuild_snapshot(metadata_retry=True)
 
     def _handle_time_code_event(self, value: str) -> None:
         """Handle a streaming time code event: ``<title> <chapter> <type> HH:MM:SS``.
@@ -1505,30 +1657,39 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
         self._snapshot.hdr_status = None
         self._snapshot.video_resolution = None
 
-    def _streaming_event_invalidated_rebuild(self, new_snapshot: _Snapshot) -> bool:
+    def _power_state_makes_rebuild_stale(self, new_snapshot: _Snapshot) -> bool:
         """Return True when the current power state makes the rebuild result stale.
 
-        That is the case when the power state of ``self._snapshot`` differs
-        from the one of ``new_snapshot`` and is OFF or UNKNOWN. The caller
-        checks it after the snapshot identity, so it covers a power state
-        written in place while the rebuild ran, for example by the QPW
-        re-query in ``_connect_and_stream``. A power-off status update and
-        the reset of ``_handle_disconnect`` replace the snapshot, so the
-        identity check catches them.
-        """
-        current = self._snapshot.power_state
-        return current != new_snapshot.power_state and current in (PowerState.OFF, PowerState.UNKNOWN)
+        That is the case when the power state of ``self._snapshot`` is OFF
+        and the one of ``new_snapshot`` is not. The caller checks it after
+        the snapshot identity, so it covers an OFF written in place while
+        the rebuild ran, for example by the QPW re-query in
+        ``_connect_and_stream``. A power-off status update and the reset of
+        ``_handle_disconnect`` replace the snapshot, so the identity check
+        catches them.
 
-    async def _rebuild_snapshot(self, *, polled: bool = False) -> None:
+        A current UNKNOWN does not make the result stale: it only says that
+        an earlier QPW failed. ``_keep_rebuild_result`` does not copy an
+        UNKNOWN that was written in place to the result.
+        """
+        return self._snapshot.power_state == PowerState.OFF and new_snapshot.power_state != PowerState.OFF
+
+    async def _rebuild_snapshot(self, *, polled: bool = False, metadata_retry: bool = False) -> None:
         """Re-poll all state from the player and swap snapshots atomically.
+
+        A rebuild that is not polled and read an audio track at elapsed time
+        0 starts one metadata retry after its swap, unless a poll runs (see
+        ``_needs_metadata_retry``).
 
         Args:
             polled: True for a polled rebuild (``_run_polled_rebuild``). The result is then
-                not checked with ``_streaming_event_invalidated_rebuild``. It
+                not checked with ``_power_state_makes_rebuild_stale``. It
                 is dropped when the snapshot was replaced, a status update
                 arrived or a control command was requested while it was built, or
                 when nothing changed or the power state is unknown. After the
                 swap, ``_apply_polled_transition`` runs.
+            metadata_retry: True for the rebuild of ``_run_metadata_retry``,
+                which starts no further retry.
         """
         old_snapshot = self._snapshot
         # Record the fields that status updates or command results write in
@@ -1559,6 +1720,9 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
 
         if new_snapshot is None:
             return
+        # Read here, because ``_keep_rebuild_result`` can copy a newer
+        # elapsed time into the result.
+        retry_wanted = not polled and not metadata_retry and self._needs_metadata_retry(new_snapshot)
         # QVL reports no level while muted. Keep the last known level.
         if new_snapshot.is_muted and new_snapshot.volume_level is None:
             new_snapshot.volume_level = self._snapshot.volume_level
@@ -1583,6 +1747,9 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
             self._apply_polled_transition(old_snapshot, new_snapshot)
         self.async_write_ha_state()
         self._schedule_artwork_fetch()
+        # A poll reads the track details at its next rebuild.
+        if retry_wanted and self._poll_task is None:
+            self._schedule_metadata_retry()
 
     def _keep_polled_result(self, old_snapshot: _Snapshot, new_snapshot: _Snapshot) -> bool:
         """Return True when the result of a polled rebuild must replace the snapshot.
@@ -1590,8 +1757,9 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
         Keeps the written position in ``new_snapshot`` when it did not move away.
         """
         if (
-            # A power-off command, a power status update or a disconnect
-            # replaces the snapshot.
+            # A power-off command, an accepted power-on command that no read
+            # confirmed (``_finish_power_on_command``), a power status update
+            # or a disconnect replaces the snapshot.
             self._snapshot is not old_snapshot
             # A failed QPW gives an almost empty snapshot.
             or new_snapshot.power_state == PowerState.UNKNOWN
@@ -1618,17 +1786,28 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
         """Return True when the result of a rebuild that is not polled must replace the snapshot.
 
         Copies the fields in ``written``, which were written in place while
-        the rebuild ran, to ``new_snapshot``.
+        the rebuild ran, to ``new_snapshot``. A power state UNKNOWN is not
+        copied: the power state that the rebuild read stays.
         """
-        if self._snapshot is not old_snapshot or self._streaming_event_invalidated_rebuild(new_snapshot):
-            # A power update, a power-off command, a disconnect or the read
-            # after a reconnect replaced the snapshot, so the result is older.
+        if self._snapshot is not old_snapshot or self._power_state_makes_rebuild_stale(new_snapshot):
+            # A power update, a power-off command, an accepted power-on
+            # command that no read confirmed (``_finish_power_on_command``),
+            # a disconnect or the read after a reconnect replaced the
+            # snapshot, or an OFF was written in place, so the result is older.
+            return False
+        if new_snapshot.power_state == PowerState.UNKNOWN:
+            # A failed QPW gives an almost empty snapshot.
             return False
         # The rebuild may have queried these values before the writes, so
         # the written values win, also when a field went back to the value
         # it had at the start.
+        read_power = new_snapshot.power_state
         for name in written:
             setattr(new_snapshot, name, getattr(old_snapshot, name))
+        if old_snapshot.power_state == PowerState.UNKNOWN:
+            # A QPW that failed while the rebuild ran can write UNKNOWN in
+            # place. It says nothing about the player, so the read value stays.
+            new_snapshot.power_state = read_power
         # The position, its time stamp and the elapsed time belong
         # together: when one of them was written, keep all three.
         if not written.isdisjoint(_POSITION_FIELDS):
@@ -1640,9 +1819,11 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
         """Run the side effects of a power-off.
 
         Cancels the delayed SVM send, so it does not go to a player that is
-        off, and resets the progress cursor and the album art.
+        off, cancels a waiting metadata retry, and resets the progress cursor
+        and the album art.
         """
         self._cancel_verbose_mode_task()
+        self._cancel_metadata_retry()
         self._reset_progress_cursor()
         if self._artwork is not None:
             self._artwork.reset()
@@ -1668,8 +1849,8 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
             or new.current_source != old.current_source
             or (self._is_active_playback(old) and not self._is_active_playback(new))
         ):
-            # "disc_type", "input_source", and "playback" that leaves play or
-            # pause: ``_clear_playback_metadata`` resets the progress cursor
+            # "disc_type", "input_source", and "playback" that leaves active
+            # playback: ``_clear_playback_metadata`` resets the progress cursor
             # and the album art.
             self._reset_progress_cursor()
             if self._artwork is not None:
@@ -1678,25 +1859,7 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
     @staticmethod
     def _streaming_playback_to_enum(status: str) -> PlaybackStatus:
         """Convert streaming playback string to PlaybackStatus enum."""
-        mapping = {
-            "play": PlaybackStatus.PLAY,
-            "pause": PlaybackStatus.PAUSE,
-            "stop": PlaybackStatus.STOP,
-            "fast_forward": PlaybackStatus.FAST_FORWARD,
-            "fast_rewind": PlaybackStatus.FAST_REWIND,
-            "slow_forward": PlaybackStatus.SLOW_FORWARD,
-            "slow_rewind": PlaybackStatus.SLOW_REWIND,
-            "step": PlaybackStatus.STEP,
-            "home_menu": PlaybackStatus.HOME_MENU,
-            "media_center": PlaybackStatus.MEDIA_CENTER,
-            "screen_saver": PlaybackStatus.SCREEN_SAVER,
-            "disc_menu": PlaybackStatus.DISC_MENU,
-            "no_disc": PlaybackStatus.NO_DISC,
-            "loading": PlaybackStatus.LOADING,
-            "open": PlaybackStatus.OPEN,
-            "close": PlaybackStatus.CLOSE,
-        }
-        return mapping.get(status, PlaybackStatus.UNKNOWN)
+        return _STREAMING_PLAYBACK_TO_STATUS.get(status, PlaybackStatus.UNKNOWN)
 
     @staticmethod
     def _map_input_source_response(raw: str) -> str:
@@ -1715,7 +1878,7 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
         if len(parts) < 4:
             return False
         time_type = parts[2]
-        seconds = _parse_hhmmss(parts[3])
+        seconds = parse_hhmmss(parts[3], _MAX_HOURS)
         if seconds is None:
             return False
 
@@ -1764,11 +1927,7 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
             _log_failed_command(self._client.host, "turn_on", warn=self.available)
             return
         await self._read_state_after_power_on()
-        # PON ACK means the player accepted the power-on, but it needs a
-        # short grace period before it reliably honors SVM 3. Fire and forget,
-        # so the service call does not wait for this delay;
-        # `_ensure_verbose_mode` waits before it sends the command.
-        self._schedule_ensure_verbose_mode()
+        self._finish_power_on_command()
 
     @override
     async def async_turn_off(self) -> None:
@@ -1788,8 +1947,13 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
 
     @override
     async def async_media_pause(self) -> None:
-        """Send pause command."""
-        if self._snapshot.playback_status == PlaybackStatus.PLAY:
+        """Send pause command while content plays, also in a fast or slow mode.
+
+        PAU can act as a toggle, so it is not sent in any other status. PAUSE
+        and STEP already show as paused.
+        """
+        status = self._snapshot.playback_status
+        if status in _ACTIVE_PLAYBACK and PLAYBACK_TO_STATE.get(status) == MediaPlayerState.PLAYING:
             self._check_command("media_pause", accepted=await self._client.play_pause_toggle(playing=True))
 
     @override
@@ -1890,6 +2054,7 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
         """
         current, muted = await self._client.query_volume()
         if current is None:
+            # An unknown mute state (None) keeps the last known one.
             if muted:
                 self._snapshot.is_muted = True
             msg = "Cannot set the volume while muted" if muted else "Cannot read the volume level"
@@ -1998,7 +2163,7 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
             msg = "The player is off or its power state is unknown"
             raise HomeAssistantError(msg)
         async with self._keys_lock:
-            _, raw = await self._client.query_input_source()
+            raw = await self._client.query_input_source()
             if raw is None:
                 msg = "Cannot read the current input source"
                 raise HomeAssistantError(msg)
@@ -2097,7 +2262,7 @@ class OppoUDPMediaPlayer(MediaPlayerEntity):
         new_state = await self._client.power_toggle()
         if new_state == PowerState.ON:
             await self._read_state_after_power_on()
-            self._schedule_ensure_verbose_mode()
+            self._finish_power_on_command()
         elif new_state == PowerState.OFF:
             self._snapshot = _Snapshot(power_state=PowerState.OFF)
             self._apply_power_off()
@@ -2155,11 +2320,19 @@ class MagnetarMediaPlayer(MediaPlayerEntity, RestoreEntity):  # pyright: ignore[
     else. Sending ``#APP`` right after connecting (see ``MagnetarClient``)
     makes the player start pushing real power/playback/volume/now-playing
     state on the same connection, which is used here when available.
-    Power/playback/mute/volume are tracked optimistically as a fallback for
+    Power/playback/mute are tracked optimistically as a fallback for
     when the push connection is down (e.g. right after HA restarts, before
     the socket reconnects) - ``assumed_state`` reflects which is currently in
-    effect. The last mute state and volume level are restored across
-    restarts; the power state is not, because the first connect sets it.
+    effect. The volume level is known only from push updates. The last mute
+    state and volume level are restored across restarts; the power state is
+    not, because the first connect sets it.
+
+    A power-on sets an assumed ON state and starts a grace time of
+    ``_MAGNETAR_POWER_ON_GRACE`` seconds, because a player that wakes up
+    takes a while to connect and to push its state. In that time a failed or
+    new connection and a connection loss do not set OFF. A play state or a
+    power-off push ends the grace time. When it ends with no such push, the
+    state is set to OFF.
     """
 
     _attr_has_entity_name = True
@@ -2197,6 +2370,8 @@ class MagnetarMediaPlayer(MediaPlayerEntity, RestoreEntity):  # pyright: ignore[
         self._media_duration: int | None = None
         self._reconnect_scheduler: _ReconnectScheduler | None = None
         self._artwork: _ArtworkFetcher | None = None
+        # Cancels the timer of the power-on grace time. None while no grace time runs.
+        self._power_on_grace_unsub: CALLBACK_TYPE | None = None
 
     @property
     @override
@@ -2389,27 +2564,52 @@ class MagnetarMediaPlayer(MediaPlayerEntity, RestoreEntity):  # pyright: ignore[
         if result is ConnectResult.FAILED:
             # There's no way to tell "player is off" from "player is unreachable
             # on the network" - treat both as off rather than leaving the last assumed
-            # power state in place.
-            self._power_state = PowerState.OFF
-            self.async_write_ha_state()
+            # power state in place. The power-on grace time keeps the assumed ON.
+            self._set_off_unless_power_on_grace()
             return
         # TCP connect succeeding doesn't mean the player is on - Magnetar's network
         # stack stays reachable in deep sleep, but doesn't respond to commands or
         # send messages, so we assume player is off as default when connectable.
         # A socket that a command already opened keeps the state that command set.
         if result is ConnectResult.OPENED:
-            self._power_state = PowerState.OFF
-            self.async_write_ha_state()
+            self._set_off_unless_power_on_grace()
         await self._client.enable_metadata_push()
         if not self._client.connected:
             return
         await self._client.start_streaming(self._handle_push_event, on_disconnect=self._handle_disconnect)
 
+    def _set_off_unless_power_on_grace(self) -> None:
+        """Set the power state to OFF and write it, unless the power-on grace time runs."""
+        if self._power_on_grace_unsub is not None:
+            return
+        self._power_state = PowerState.OFF
+        self.async_write_ha_state()
+
+    def _start_power_on_grace(self) -> None:
+        """Start the power-on grace time, replacing one that runs."""
+        self._cancel_power_on_grace()
+        self._power_on_grace_unsub = async_call_later(
+            self.hass, _MAGNETAR_POWER_ON_GRACE, HassJob(self._on_power_on_grace_end)
+        )
+
+    def _cancel_power_on_grace(self) -> None:
+        """End the power-on grace time without a state change."""
+        if self._power_on_grace_unsub is not None:
+            self._power_on_grace_unsub()
+            self._power_on_grace_unsub = None
+
+    @callback
+    def _on_power_on_grace_end(self, _now: datetime) -> None:
+        """Set OFF when the grace time ends: no play state or power-off push came since the power-on."""
+        self._power_on_grace_unsub = None
+        self._power_state = PowerState.OFF
+        self.async_write_ha_state()
+
     @callback
     def _handle_disconnect(self) -> None:
         """Handle push-channel loss: treat the player as off (see
-        `_connect_and_stream`), drop real now-playing data, and schedule a
-        reconnect.
+        `_connect_and_stream`) unless the power-on grace time runs, drop real
+        now-playing data, and schedule a reconnect.
         """
         self._reset_session_state()
         self.async_write_ha_state()
@@ -2417,8 +2617,12 @@ class MagnetarMediaPlayer(MediaPlayerEntity, RestoreEntity):  # pyright: ignore[
             self._reconnect_scheduler.schedule()
 
     def _reset_session_state(self) -> None:
-        """Drop all state of the push session. Used on connection loss and on removal."""
-        self._power_state = PowerState.OFF
+        """Drop all state of the push session. Used on connection loss and on removal.
+
+        The power state stays as it is while the power-on grace time runs.
+        """
+        if self._power_on_grace_unsub is None:
+            self._power_state = PowerState.OFF
         self._push_active = False
         self._play_state = None
         self._media_content_type = None
@@ -2440,13 +2644,16 @@ class MagnetarMediaPlayer(MediaPlayerEntity, RestoreEntity):  # pyright: ignore[
         """
         changed = not self._push_active
         self._push_active = True
-        if isinstance(event, MagnetarPlayState):
-            changed |= self._apply_play_state(event)
-        elif isinstance(event, MagnetarVolumeUpdate):
+        if isinstance(event, MagnetarVolumeUpdate):
             changed |= self._apply_volume_update(event)
         else:
-            self._apply_power_off()
-            changed = True
+            # A play state or a power-off push gives the real power state.
+            self._cancel_power_on_grace()
+            if isinstance(event, MagnetarPlayState):
+                changed |= self._apply_play_state(event)
+            else:
+                self._apply_power_off()
+                changed = True
         if changed:
             self.async_write_ha_state()
 
@@ -2501,7 +2708,7 @@ class MagnetarMediaPlayer(MediaPlayerEntity, RestoreEntity):  # pyright: ignore[
             self._apply_media_info(event)
 
         media_changed = changed
-        position = _parse_hhmmss(event.curr_time) if event.curr_time else None
+        position = parse_hhmmss(event.curr_time, _MAX_HOURS) if event.curr_time else None
         # With another change, for example play <-> pause, the position gets a
         # new time stamp, so Home Assistant computes from the right start.
         if position is not None and (
@@ -2533,12 +2740,16 @@ class MagnetarMediaPlayer(MediaPlayerEntity, RestoreEntity):  # pyright: ignore[
         self._media_title = event.track_title or event.title or event.file_name
         self._media_artist = event.disc_artist or event.artist
         self._media_album = event.disc_title
-        self._media_duration = _parse_hhmmss(event.total_time) if event.total_time else None
+        self._media_duration = parse_hhmmss(event.total_time, _MAX_HOURS) if event.total_time else None
 
     def _apply_volume_update(self, event: MagnetarVolumeUpdate) -> bool:
-        """Update real volume/mute state from a push update. Returns True when it changed."""
+        """Update real volume/mute state from a push update. Returns True when it changed.
+
+        A mute state or a volume that the update does not give (None) keeps the last value.
+        """
         old = (self._is_muted, self._volume_level)
-        self._is_muted = event.muted
+        if event.muted is not None:
+            self._is_muted = event.muted
         if event.volume is not None:
             self._volume_level = event.volume / 100.0
         return (self._is_muted, self._volume_level) != old
@@ -2563,6 +2774,8 @@ class MagnetarMediaPlayer(MediaPlayerEntity, RestoreEntity):  # pyright: ignore[
         If the removal is cancelled while it waits for the reconnect attempt,
         it still closes the connection and drops the session state.
         """
+        # First, so the timer cannot fire during the waits below.
+        self._cancel_power_on_grace()
         try:
             if self._reconnect_scheduler is not None:
                 await self._reconnect_scheduler.stop()
@@ -2572,6 +2785,8 @@ class MagnetarMediaPlayer(MediaPlayerEntity, RestoreEntity):  # pyright: ignore[
                 if self._artwork is not None:
                     await self._artwork.close()
             finally:
+                # A power-on during the waits above can start the timer again.
+                self._cancel_power_on_grace()
                 # The entity object can be added again, so start that from a clean state.
                 self._reset_session_state()
 
@@ -2604,13 +2819,42 @@ class MagnetarMediaPlayer(MediaPlayerEntity, RestoreEntity):  # pyright: ignore[
 
     @override
     async def async_turn_on(self) -> None:
-        """Turn the player on (state is assumed - see MagnetarClient)."""
-        self._set_power(await self._client.power_on(), PlaybackStatus.STOP)
+        """Turn the player on (state is assumed - see MagnetarClient).
+
+        Starts the power-on grace time (see the class docstring). Starts a
+        connect attempt, unless the push reader already runs.
+
+        When push updates already show the player as on, the command is
+        still sent, but no grace time starts and the playback state stays.
+        The assumed state is written only when the grace time of this call
+        still runs after the command: a turn off, a removal or a play state
+        push during the command ends it, and their state stays.
+        """
+        grace: CALLBACK_TYPE | None = None
+        if not (self._push_active and self._power_state == PowerState.ON):
+            # Started before the wait, so a removal or a turn off during the
+            # wait cancels it.
+            self._start_power_on_grace()
+            grace = self._power_on_grace_unsub
+        try:
+            power = await self._client.power_on()
+        except BaseException:
+            # Also a cancel of the service call. The power-on may not have been sent.
+            if grace is not None and self._power_on_grace_unsub is grace:
+                self._cancel_power_on_grace()
+            raise
+        if grace is not None and self._power_on_grace_unsub is grace:
+            self._set_power(power, PlaybackStatus.STOP)
+        if self._reconnect_scheduler is not None and not self._client.streaming:
+            self._reconnect_scheduler.run_now()
 
     @override
     async def async_turn_off(self) -> None:
-        """Turn the player off (state is assumed)."""
-        self._set_power(await self._client.power_off(), PlaybackStatus.UNKNOWN)
+        """Turn the player off (state is assumed) and end the power-on grace time."""
+        power = await self._client.power_off()
+        # After the wait, so it also ends a grace time that a turn on started during the wait.
+        self._cancel_power_on_grace()
+        self._set_power(power, PlaybackStatus.UNKNOWN)
 
     async def async_power_toggle(self) -> None:
         """Toggle power.
@@ -2619,9 +2863,9 @@ class MagnetarMediaPlayer(MediaPlayerEntity, RestoreEntity):  # pyright: ignore[
         this wakes the player like ``turn_on``.
         """
         if self._power_state == PowerState.ON:
-            self._set_power(await self._client.power_off(), PlaybackStatus.UNKNOWN)
+            await self.async_turn_off()
         else:
-            self._set_power(await self._client.power_on(), PlaybackStatus.STOP)
+            await self.async_turn_on()
 
     @override
     async def async_media_play(self) -> None:

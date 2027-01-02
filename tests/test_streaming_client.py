@@ -670,3 +670,108 @@ async def test_cancelled_stop_still_ends_command_on_reader_that_never_ran() -> N
     assert not client._reader_active
     assert client._pending_response is None
     assert recorder.disconnects == 0
+
+
+# --- Event queue ---
+
+
+async def test_full_event_queue_drops_oldest_events() -> None:
+    """Events that come while the queue is full push out the oldest ones, so the newest are delivered in order."""
+    reader = asyncio.StreamReader()
+    client, _writer, recorder = await start(reader)
+    size = streaming_client.DEFAULT_STREAM_EVENT_QUEUE_SIZE
+    events = [("time_code", str(number)) for number in range(size + 3)]
+    # No await between the calls, so the dispatcher takes no event meanwhile.
+    for event in events:
+        client._enqueue_streaming_event(event)
+    queue = client._event_queue
+    assert queue is not None
+    assert queue.qsize() == size
+    await spin()
+    assert recorder.events == events[3:]
+    await client.stop_streaming()
+
+
+async def test_event_without_queue_is_dropped() -> None:
+    """An event for a client that does not stream is dropped without an error."""
+    client, _writer = connected_client(asyncio.StreamReader())
+    client._enqueue_streaming_event(("power", "on"))
+    assert client._event_queue is None
+
+
+# --- Closed client ---
+
+
+def closed_client(monkeypatch: pytest.MonkeyPatch) -> tuple[OppoClient, list[FakeWriter]]:
+    """Return a client that is not connected, and the list of the writers of the connections it opens."""
+    client = OppoClient("192.0.2.1")
+    writers: list[FakeWriter] = []
+
+    async def do_connect() -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        writer = FakeWriter()
+        writers.append(writer)
+        return asyncio.StreamReader(), cast("asyncio.StreamWriter", writer)
+
+    monkeypatch.setattr(client, "_do_connect", do_connect)
+    return client, writers
+
+
+async def test_connect_after_disconnect_fails_without_open(monkeypatch: pytest.MonkeyPatch) -> None:
+    """After disconnect() a connect fails at once and opens no connection."""
+    client, writers = closed_client(monkeypatch)
+    await client.disconnect()
+    assert await client.connect() is streaming_client.ConnectResult.FAILED
+    assert writers == []
+    assert not client.connected
+
+
+async def test_command_after_disconnect_opens_no_connection(monkeypatch: pytest.MonkeyPatch) -> None:
+    """After disconnect() a command returns None and opens no connection."""
+    client, writers = closed_client(monkeypatch)
+    await client.disconnect()
+    assert await client._send_command("QPW") is None
+    assert writers == []
+
+
+async def test_reopen_allows_connect_again(monkeypatch: pytest.MonkeyPatch) -> None:
+    """After reopen() a connect opens a connection, and the next connect finds it open."""
+    client, writers = closed_client(monkeypatch)
+    await client.disconnect()
+    client.reopen()
+    assert await client.connect() is streaming_client.ConnectResult.OPENED
+    assert await client.connect() is streaming_client.ConnectResult.ALREADY_OPEN
+    assert len(writers) == 1
+    assert client.connected
+
+
+async def test_disconnect_during_open_closes_new_connection(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A disconnect() while a connection opens makes that connect fail and closes the new connection."""
+    client = OppoClient("192.0.2.1")
+    writer = FakeWriter()
+    opened = asyncio.Event()
+
+    async def do_connect() -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        await opened.wait()
+        return asyncio.StreamReader(), cast("asyncio.StreamWriter", writer)
+
+    monkeypatch.setattr(client, "_do_connect", do_connect)
+    connecting = asyncio.create_task(client.connect())
+    await spin()
+    assert not connecting.done()
+    await client.disconnect()
+    opened.set()
+    assert await connecting is streaming_client.ConnectResult.FAILED
+    assert writer.closed
+    assert not client.connected
+    assert client._writer is None
+
+
+async def test_start_streaming_on_closed_client_starts_no_reader() -> None:
+    """A closed client starts no reader, also when its connection is still open."""
+    client, _writer = connected_client(asyncio.StreamReader())
+    recorder = Recorder()
+    client._closed = True
+    await client.start_streaming(recorder.on_event, on_disconnect=recorder.on_disconnect)
+    assert not client.streaming
+    assert client._streaming_task is None
+    assert client._dispatcher_task is None

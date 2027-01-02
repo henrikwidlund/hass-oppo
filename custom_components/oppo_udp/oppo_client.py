@@ -10,7 +10,7 @@ import socket
 from typing import Literal, NamedTuple, override
 
 from .const import COMMAND_INTERVAL, DEFAULT_PORT, DEFAULT_TIMEOUT
-from .parse_util import parse_ascii_int
+from .parse_util import parse_ascii_int, parse_hhmmss
 from .streaming_client import ConnectResult, StreamingTcpClient
 
 _LOGGER = logging.getLogger(__name__)
@@ -18,6 +18,8 @@ _LOGGER = logging.getLogger(__name__)
 # Highest volume in a reply or update, for example "OK 100" or "@UVL 095".
 # The volume level is volume / 100 and must be in 0..1.
 _MAX_VOLUME = 100
+# Highest hours value in the HH:MM:SS reply to a time query.
+_MAX_REPLY_HOURS = 99
 _FRAME_TOO_LONG_WARNING = "Frame from %s is longer than the buffer limit, dropping the connection"
 
 # Commands, besides queries (Q...), that are sent once more after "@ER OVERTIME".
@@ -97,18 +99,6 @@ class DiscType(StrEnum):
     UNKNOWN = "unknown"
 
 
-class InputSource(StrEnum):
-    """Input source."""
-
-    BLURAY_PLAYER = "BD-PLAYER"
-    HDMI_IN = "HDMI-IN"
-    ARC_HDMI_OUT = "ARC-HDMI-OUT"
-    OPTICAL = "OPTICAL-IN"
-    COAXIAL = "COAXIAL-IN"
-    USB_AUDIO = "USB-AUDIO-IN"
-    UNKNOWN = "unknown"
-
-
 class RepeatMode(StrEnum):
     """Repeat playback mode."""
 
@@ -172,15 +162,6 @@ _QDT_REPLY_TO_DISC_TYPE: dict[str, DiscType] = {
     "UHBD": DiscType.ULTRA_HD_BLURAY,
     "NO-DISC": DiscType.NO_DISC,
     "UNKNOW-DISC": DiscType.UNKNOWN_DISC,
-}
-
-_QIS_REPLY_TO_SOURCE: dict[str, InputSource] = {
-    "0 BD-PLAYER": InputSource.BLURAY_PLAYER,
-    "1 HDMI-IN": InputSource.HDMI_IN,
-    "2 ARC-HDMI-OUT": InputSource.ARC_HDMI_OUT,
-    "3 OPTICAL-IN": InputSource.OPTICAL,
-    "4 COAXIAL-IN": InputSource.COAXIAL,
-    "5 USB-AUDIO-IN": InputSource.USB_AUDIO,
 }
 
 _HDR_RESPONSE_TO_VALUE: dict[str, str] = {
@@ -544,6 +525,11 @@ class OppoClient(StreamingTcpClient[tuple[str, str]]):
             return response[4:] if len(response) > 4 else ""
         return None
 
+    async def _send_ok(self, command: str) -> bool:
+        """Send a command and return True when the reply is an OK reply."""
+        response = await self._send_command(command)
+        return response is not None and response.startswith("@OK")
+
     # --- Power commands ---
 
     async def power_on(self) -> bool:
@@ -569,33 +555,27 @@ class OppoClient(StreamingTcpClient[tuple[str, str]]):
 
     async def play_pause_toggle(self, *, playing: bool) -> bool:
         """Toggle Play/Pause playback."""
-        response = await self._send_command("PAU" if playing else "PLA")
-        return response is not None and "@OK" in response
+        return await self._send_ok("PAU" if playing else "PLA")
 
     async def stop(self) -> bool:
         """Stop playback."""
-        response = await self._send_command("STP")
-        return response is not None and "@OK" in response
+        return await self._send_ok("STP")
 
     async def next_track(self) -> bool:
         """Skip to next track/chapter."""
-        response = await self._send_command("NXT")
-        return response is not None and "@OK" in response
+        return await self._send_ok("NXT")
 
     async def previous_track(self) -> bool:
         """Skip to previous track/chapter."""
-        response = await self._send_command("PRE")
-        return response is not None and "@OK" in response
+        return await self._send_ok("PRE")
 
     async def fast_forward(self) -> bool:
         """Fast forward."""
-        response = await self._send_command("FWD")
-        return response is not None and "@OK" in response
+        return await self._send_ok("FWD")
 
     async def fast_reverse(self) -> bool:
         """Fast reverse."""
-        response = await self._send_command("REV")
-        return response is not None and "@OK" in response
+        return await self._send_ok("REV")
 
     # --- Volume commands ---
 
@@ -632,48 +612,39 @@ class OppoClient(StreamingTcpClient[tuple[str, str]]):
 
     async def home(self) -> bool:
         """Go to home menu."""
-        response = await self._send_command("HOM")
-        return response is not None and "@OK" in response
+        return await self._send_ok("HOM")
 
     async def navigate_up(self) -> bool:
         """Navigate up."""
-        response = await self._send_command("NUP")
-        return response is not None and "@OK" in response
+        return await self._send_ok("NUP")
 
     async def navigate_down(self) -> bool:
         """Navigate down."""
-        response = await self._send_command("NDN")
-        return response is not None and "@OK" in response
+        return await self._send_ok("NDN")
 
     async def navigate_left(self) -> bool:
         """Navigate left."""
-        response = await self._send_command("NLT")
-        return response is not None and "@OK" in response
+        return await self._send_ok("NLT")
 
     async def navigate_right(self) -> bool:
         """Navigate right."""
-        response = await self._send_command("NRT")
-        return response is not None and "@OK" in response
+        return await self._send_ok("NRT")
 
     async def select(self) -> bool:
         """Select / Enter."""
-        response = await self._send_command("SEL")
-        return response is not None and "@OK" in response
+        return await self._send_ok("SEL")
 
     async def return_back(self) -> bool:
         """Return / Back."""
-        response = await self._send_command("RET")
-        return response is not None and "@OK" in response
+        return await self._send_ok("RET")
 
     async def top_menu(self) -> bool:
         """Show top menu."""
-        response = await self._send_command("TTL")
-        return response is not None and "@OK" in response
+        return await self._send_ok("TTL")
 
     async def popup_menu(self) -> bool:
         """Show popup menu."""
-        response = await self._send_command("MNU")
-        return response is not None and "@OK" in response
+        return await self._send_ok("MNU")
 
     # --- Tray ---
 
@@ -692,8 +663,7 @@ class OppoClient(StreamingTcpClient[tuple[str, str]]):
 
     async def input_menu(self) -> bool:
         """Press the INPUT key, which opens the input source menu (pre-20X)."""
-        response = await self._send_command("SRC")
-        return response is not None and "@OK" in response
+        return await self._send_ok("SRC")
 
     # --- Toggles / extras ---
 
@@ -707,18 +677,15 @@ class OppoClient(StreamingTcpClient[tuple[str, str]]):
 
     async def info_toggle(self) -> bool:
         """Show/hide on-screen display."""
-        response = await self._send_command("OSD")
-        return response is not None and "@OK" in response
+        return await self._send_ok("OSD")
 
     async def audio_language_toggle(self) -> bool:
         """Change audio language or channel."""
-        response = await self._send_command("AUD")
-        return response is not None and "@OK" in response
+        return await self._send_ok("AUD")
 
     async def subtitle_toggle(self) -> bool:
         """Change subtitle language."""
-        response = await self._send_command("SUB")
-        return response is not None and "@OK" in response
+        return await self._send_ok("SUB")
 
     async def zoom(self) -> str | None:
         """Cycle zoom / aspect ratio. Returns the current zoom value."""
@@ -757,14 +724,19 @@ class OppoClient(StreamingTcpClient[tuple[str, str]]):
             return PlaybackStatus.UNKNOWN
         return _QPL_REPLY_TO_STATUS.get(response, PlaybackStatus.UNKNOWN)
 
-    async def query_volume(self) -> tuple[int | None, bool]:
-        """Query volume. Returns (volume_level, is_muted)."""
+    async def query_volume(self) -> tuple[int | None, bool | None]:
+        """Query volume. Returns (volume_level, is_muted).
+
+        ``is_muted`` is None when the mute state is not known: no reply, an
+        error reply, or text that is neither "MUTE" nor a level in 0..100.
+        """
         response = self._parse_ok_response(await self._send_command("QVL"))
         if response is None:
-            return None, False
+            return None, None
         if response == "MUTE":
             return None, True
-        return parse_ascii_int(response, _MAX_VOLUME), False
+        level = parse_ascii_int(response, _MAX_VOLUME)
+        return level, None if level is None else False
 
     async def query_disc_type(self) -> DiscType:
         """Query disc type."""
@@ -773,12 +745,13 @@ class OppoClient(StreamingTcpClient[tuple[str, str]]):
             return DiscType.UNKNOWN
         return _QDT_REPLY_TO_DISC_TYPE.get(response, DiscType.UNKNOWN)
 
-    async def query_input_source(self) -> tuple[InputSource, str | None]:
-        """Query current input source. Returns (source_enum, raw_response)."""
-        response = self._parse_ok_response(await self._send_command("QIS"))
-        if response is None:
-            return InputSource.UNKNOWN, None
-        return _QIS_REPLY_TO_SOURCE.get(response, InputSource.UNKNOWN), response
+    async def query_input_source(self) -> str | None:
+        """Query current input source.
+
+        Returns the raw reply, for example ``'1 HDMI-IN'``, or None for no
+        reply or an error reply.
+        """
+        return self._parse_ok_response(await self._send_command("QIS"))
 
     async def query_track_elapsed_time(self) -> int | None:
         """Query track/title elapsed time in seconds."""
@@ -831,16 +804,21 @@ class OppoClient(StreamingTcpClient[tuple[str, str]]):
         return self._parse_ok_response(await self._send_command("QST"))
 
     async def query_aspect_ratio(self) -> str | None:
-        """Query aspect ratio. Returns lowercase code matching streaming UAR."""
+        """Query aspect ratio. Returns the code in lower case.
+
+        The UAR status update carries the same code. The client passes that
+        update on as received, and the entity lowercases it.
+        """
         response = self._parse_ok_response(await self._send_command("QAR"))
         return response.lower() if response else response
 
     async def query_three_d_status(self) -> str | None:
-        """Query 3D status. Returns ``'3d'`` or ``'2d'``."""
+        """Query 3D status. Returns ``'3d'`` or ``'2d'``, or None for no reply or any other text."""
         response = self._parse_ok_response(await self._send_command("Q3D"))
         if response is None:
             return None
-        return "3d" if response.upper() == "3D" else "2d"
+        value = response.lower()
+        return value if value in ("3d", "2d") else None
 
     async def query_hdmi_resolution(self) -> str | None:
         """Query the current HDMI output resolution."""
@@ -981,8 +959,10 @@ class OppoClient(StreamingTcpClient[tuple[str, str]]):
             return name, value
 
         if code == "UPW":
-            state = "on" if value == "1" else "off"
-            return "power", state
+            if value == "1":
+                return "power", "on"
+            if value == "0":
+                return "power", "off"
 
         if code == "UPL":
             status = self._parse_streaming_playback(value)
@@ -996,8 +976,12 @@ class OppoClient(StreamingTcpClient[tuple[str, str]]):
             return "disc_type", disc_type
 
         if code == "U3D":
-            return "three_d", "3d" if value == "3D" else "2d"
+            if value == "3D":
+                return "three_d", "3d"
+            if value == "2D":
+                return "three_d", "2d"
 
+        # Also a known code with a value that is not valid for it.
         return "unknown", f"{code} {value}"
 
     @staticmethod
@@ -1038,17 +1022,7 @@ class OppoClient(StreamingTcpClient[tuple[str, str]]):
     @staticmethod
     def _parse_time(response: str | None) -> int | None:
         """Parse a time response (HH:MM:SS) into total seconds."""
-        if response is None:
-            return None
-        parts = response.split(":")
-        if len(parts) != 3:
-            return None
-        hours = parse_ascii_int(parts[0], 99)
-        minutes = parse_ascii_int(parts[1], 59)
-        seconds = parse_ascii_int(parts[2], 59)
-        if hours is None or minutes is None or seconds is None:
-            return None
-        return hours * 3600 + minutes * 60 + seconds
+        return None if response is None else parse_hhmmss(response, _MAX_REPLY_HOURS)
 
     def _frame_command(self, command: str) -> bytes:
         """Frame a bare command code for the wire.
