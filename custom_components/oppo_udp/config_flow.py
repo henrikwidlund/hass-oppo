@@ -441,9 +441,10 @@ class OppoUDPConfigFlow(ConfigFlow, domain=DOMAIN):
         """Validate an Oppo entry by querying power status.
 
         Pre-20X models (BDP-83/93/95/103/105) frame commands with the IP
-        ``REMOTE`` protocol and listen on model-specific ports. When the user
-        leaves the port at the UDP-20X default, substitute the model's port;
-        an explicit value is respected so non-standard setups can override it.
+        ``REMOTE`` protocol and listen on model-specific ports. For these
+        models, port 23 (the UDP-20X default) means the port of the model.
+        Any other port is used as given, so a non-standard setup can set its
+        own port, but not port 23.
         """
         model = user_input[CONF_MODEL]
         use_remote = model in PRE_20X_MODELS
@@ -468,9 +469,9 @@ class OppoUDPConfigFlow(ConfigFlow, domain=DOMAIN):
 
         Magnetar players answer commands with ``ack`` only - there is no query
         to confirm identity, so a successful TCP connection is the strongest
-        check available. The port defaults to the Magnetar control port (8102)
-        when the user leaves the Oppo default untouched, but any explicit value
-        is respected so non-standard setups can override it.
+        check available. Port 23 (the Oppo default) means the Magnetar control
+        port (8102). Any other port is used as given, so a non-standard setup
+        can set its own port, but not port 23.
         """
         if parse_mac(user_input.get(CONF_MAC, "")) is None:
             return {CONF_MAC: "invalid_mac"}

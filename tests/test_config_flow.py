@@ -12,17 +12,32 @@ from typing import Any, ClassVar
 
 from custom_components.oppo_udp import config_flow
 from custom_components.oppo_udp.config_flow import OppoUDPConfigFlow, _normalize_host
-from custom_components.oppo_udp.const import CONF_MODEL, DOMAIN, MODEL_BDP10X, MODEL_MAGNETAR, MODEL_UDP203
+from custom_components.oppo_udp.const import (
+    CONF_MODEL,
+    DOMAIN,
+    MODEL_BDP10X,
+    MODEL_BDP83,
+    MODEL_MAGNETAR,
+    MODEL_UDP203,
+    OPPO_MODELS,
+)
 from custom_components.oppo_udp.media_player import MagnetarMediaPlayer, OppoUDPMediaPlayer
+from custom_components.oppo_udp.oppo_client import PowerState
 from custom_components.oppo_udp.streaming_client import ConnectResult
 from hypothesis import example, given, strategies as st
 import probatio as vol
 import pytest
 
-from homeassistant.config_entries import SOURCE_INTEGRATION_DISCOVERY, SOURCE_RECONFIGURE, SOURCE_SSDP, SOURCE_USER
+from homeassistant.config_entries import (
+    SOURCE_INTEGRATION_DISCOVERY,
+    SOURCE_RECONFIGURE,
+    SOURCE_SSDP,
+    SOURCE_USER,
+    ConfigEntryState,
+)
 from homeassistant.const import CONF_HOST, CONF_MAC, CONF_NAME, CONF_PORT
 from homeassistant.data_entry_flow import AbortFlow, FlowResultType
-from homeassistant.helpers.service_info.ssdp import ATTR_UPNP_MODEL_NAME, SsdpServiceInfo
+from homeassistant.helpers.service_info.ssdp import ATTR_UPNP_FRIENDLY_NAME, ATTR_UPNP_MODEL_NAME, SsdpServiceInfo
 
 
 @dataclass
@@ -33,6 +48,7 @@ class FakeEntry:
     unique_id: str | None
     entry_id: str = "entry1"
     source: str = SOURCE_USER
+    state: ConfigEntryState = ConfigEntryState.LOADED
     update_listeners: list[Any] = field(default_factory=list[Any])
 
 
@@ -294,6 +310,285 @@ async def test_magnetar_confirm_keeps_input_after_failed_check(monkeypatch: pyte
     assert result.get("step_id") == "magnetar_confirm"
     assert result.get("errors") == {CONF_MAC: "invalid_mac"}
     assert suggested(result) == {CONF_NAME: "Cinema", CONF_MAC: "aa"}
+
+
+def ssdp_info(model_name: str | None, location: str | None, friendly_name: str | None = None) -> SsdpServiceInfo:
+    """Return an SSDP discovery of a device with this UPnP model name and location."""
+    upnp: dict[str, Any] = {}
+    if model_name is not None:
+        upnp[ATTR_UPNP_MODEL_NAME] = model_name
+    if friendly_name is not None:
+        upnp[ATTR_UPNP_FRIENDLY_NAME] = friendly_name
+    return SsdpServiceInfo(ssdp_usn="usn", ssdp_st="st", upnp=upnp, ssdp_location=location)
+
+
+@pytest.mark.parametrize(
+    ("model_name", "location"),
+    [
+        ("OPPO BDP-83", "http://192.0.2.1:80/description.xml"),
+        ("oppo udp-203", "http://192.0.2.1:80/description.xml"),
+        (None, "http://192.0.2.1:80/description.xml"),
+        ("OPPO UDP-203", None),
+        ("OPPO UDP-203", ""),
+        ("OPPO UDP-203", "description.xml"),
+    ],
+    ids=["unknown_model", "model_in_lower_case", "no_model", "no_location", "empty_location", "location_without_host"],
+)
+async def test_ssdp_unknown_device_aborts(model_name: str | None, location: str | None) -> None:
+    """An SSDP device with an unknown model, or without a host in its location, aborts and sets no unique ID."""
+    flow = make_flow(FakeHass(), SOURCE_SSDP)
+    result = await flow.async_step_ssdp(ssdp_info(model_name, location))
+    assert result.get("type") is FlowResultType.ABORT
+    assert result.get("reason") == "not_oppo_player"
+    assert flow.unique_id is None
+
+
+@pytest.mark.parametrize(
+    "discovery_info",
+    [
+        {CONF_HOST: " 192.0.2.1 ", CONF_PORT: 23, CONF_NAME: "Player"},
+        {CONF_HOST: "192.0.2.1", CONF_MODEL: MODEL_MAGNETAR},
+    ],
+    ids=["oppo", "magnetar"],
+)
+async def test_integration_discovery_of_configured_host_aborts(discovery_info: dict[str, Any]) -> None:
+    """A discovered host that an entry already has aborts the flow and changes nothing."""
+    hass = FakeHass(FakeEntry({CONF_HOST: "192.0.2.1"}, "192.0.2.1"))
+    flow = make_flow(hass, SOURCE_INTEGRATION_DISCOVERY)
+    with pytest.raises(AbortFlow, match="already_configured"):
+        await flow.async_step_integration_discovery(discovery_info)
+    assert hass.config_entries.updates == []
+    assert hass.config_entries.reloads == []
+
+
+async def test_ssdp_discovery_of_configured_host_aborts() -> None:
+    """An SSDP device at a host that an entry already has aborts the flow."""
+    hass = FakeHass(FakeEntry({CONF_HOST: "192.0.2.1"}, "192.0.2.1"))
+    flow = make_flow(hass, SOURCE_SSDP)
+    with pytest.raises(AbortFlow, match="already_configured"):
+        await flow.async_step_ssdp(ssdp_info("OPPO UDP-203", "http://192.0.2.1:80/description.xml"))
+    assert hass.config_entries.updates == []
+    assert hass.config_entries.reloads == []
+
+
+@dataclass
+class ClientScript:
+    """What the fake clients of a test answer, and what the connection check did with them."""
+
+    connect: ConnectResult | Exception = ConnectResult.OPENED
+    power: PowerState | Exception = PowerState.ON
+    # The arguments of each client that was created.
+    created: list[dict[str, Any]] = field(default_factory=list[dict[str, Any]])
+    # The client methods in the order of their calls.
+    calls: list[str] = field(default_factory=list[str])
+
+
+@pytest.fixture
+def clients(monkeypatch: pytest.MonkeyPatch) -> ClientScript:
+    """Replace the Oppo and the Magnetar client of the config flow with fakes that follow a script."""
+    script = ClientScript()
+
+    class FakeClient:
+        async def connect(self) -> ConnectResult:
+            script.calls.append("connect")
+            if isinstance(script.connect, Exception):
+                raise script.connect
+            return script.connect
+
+        async def disconnect(self) -> None:
+            script.calls.append("disconnect")
+
+    class FakeOppoClient(FakeClient):
+        def __init__(self, host: str, *, port: int, use_remote_framing: bool) -> None:
+            script.created.append({"host": host, "port": port, "remote": use_remote_framing})
+
+        async def query_power_status(self) -> PowerState:
+            script.calls.append("power")
+            if isinstance(script.power, Exception):
+                raise script.power
+            return script.power
+
+    class FakeMagnetarClient(FakeClient):
+        def __init__(self, host: str, mac: str, *, port: int) -> None:
+            script.created.append({"host": host, "mac": mac, "port": port})
+
+    monkeypatch.setattr(config_flow, "OppoClient", FakeOppoClient)
+    monkeypatch.setattr(config_flow, "MagnetarClient", FakeMagnetarClient)
+    return script
+
+
+async def test_discovery_confirm_creates_entry(clients: ClientScript) -> None:
+    """A confirmed OREMOTE discovery without a model offers all Oppo models and saves the port of the chosen one."""
+    flow = make_flow(FakeHass(), SOURCE_INTEGRATION_DISCOVERY)
+    form = await flow.async_step_integration_discovery({CONF_HOST: "192.0.2.1", CONF_PORT: 23, CONF_NAME: "Player"})
+    assert form.get("step_id") == "discovery_confirm"
+    assert form.get("description_placeholders") == {"host": "192.0.2.1", "port": "23"}
+    assert flow.context.get("title_placeholders") == {"name": "Player"}
+    schema: Any = form.get("data_schema")
+    assert schema({CONF_NAME: "Player", CONF_MODEL: OPPO_MODELS[-1]})[CONF_MODEL] == OPPO_MODELS[-1]
+    with pytest.raises(vol.Invalid):
+        schema({CONF_NAME: "Player", CONF_MODEL: MODEL_MAGNETAR})
+
+    result = await flow.async_step_discovery_confirm({CONF_NAME: "Living room", CONF_MODEL: MODEL_BDP10X})
+    assert result.get("type") is FlowResultType.CREATE_ENTRY
+    assert result.get("title") == "Living room"
+    assert result.get("data") == {
+        CONF_HOST: "192.0.2.1",
+        CONF_PORT: 48360,
+        CONF_NAME: "Living room",
+        CONF_MODEL: MODEL_BDP10X,
+        CONF_MAC: "",
+    }
+    assert flow.unique_id == "192.0.2.1"
+    assert clients.created == [{"host": "192.0.2.1", "port": 48360, "remote": True}]
+    assert clients.calls == ["connect", "power", "disconnect"]
+
+
+async def test_ssdp_confirm_creates_entry(clients: ClientScript) -> None:
+    """A confirmed SSDP discovery offers only its model and saves the port of that model."""
+    flow = make_flow(FakeHass(), SOURCE_SSDP)
+    form = await flow.async_step_ssdp(ssdp_info("OPPO BDP-105D", "http://192.0.2.3:80/description.xml", "Cinema"))
+    assert form.get("step_id") == "discovery_confirm"
+    assert form.get("description_placeholders") == {"host": "192.0.2.3", "port": "48360"}
+    schema: Any = form.get("data_schema")
+    assert schema({}) == {CONF_NAME: "Cinema", CONF_MODEL: MODEL_BDP10X}
+    with pytest.raises(vol.Invalid):
+        schema({CONF_NAME: "Cinema", CONF_MODEL: MODEL_UDP203})
+
+    result = await flow.async_step_discovery_confirm({CONF_NAME: "Cinema", CONF_MODEL: MODEL_BDP10X})
+    assert result.get("type") is FlowResultType.CREATE_ENTRY
+    assert result.get("data") == {
+        CONF_HOST: "192.0.2.3",
+        CONF_PORT: 48360,
+        CONF_NAME: "Cinema",
+        CONF_MODEL: MODEL_BDP10X,
+        CONF_MAC: "",
+    }
+    assert clients.created == [{"host": "192.0.2.3", "port": 48360, "remote": True}]
+
+
+async def test_ssdp_without_friendly_name_uses_model() -> None:
+    """An SSDP device without a friendly name gets a name from its model."""
+    flow = make_flow(FakeHass(), SOURCE_SSDP)
+    await flow.async_step_ssdp(ssdp_info("OPPO UDP-203", "http://192.0.2.3:80/description.xml"))
+    assert flow._discovered_name == f"Oppo {MODEL_UDP203}"
+    assert flow._discovered_port == 23
+
+
+async def test_magnetar_confirm_creates_entry(clients: ClientScript) -> None:
+    """A confirmed Magnetar discovery saves the Magnetar port and the MAC address that the user gave."""
+    flow = make_flow(FakeHass(), SOURCE_INTEGRATION_DISCOVERY)
+    form = await flow.async_step_integration_discovery({CONF_HOST: "192.0.2.5", CONF_MODEL: MODEL_MAGNETAR})
+    assert form.get("step_id") == "magnetar_confirm"
+    assert form.get("description_placeholders") == {"host": "192.0.2.5"}
+    assert flow.context.get("title_placeholders") == {"name": "Magnetar"}
+
+    result = await flow.async_step_magnetar_confirm({CONF_NAME: "Cinema", CONF_MAC: "aa:bb:cc:dd:ee:ff"})
+    assert result.get("type") is FlowResultType.CREATE_ENTRY
+    assert result.get("title") == "Cinema"
+    assert result.get("data") == {
+        CONF_HOST: "192.0.2.5",
+        CONF_PORT: 8102,
+        CONF_NAME: "Cinema",
+        CONF_MODEL: MODEL_MAGNETAR,
+        CONF_MAC: "aa:bb:cc:dd:ee:ff",
+    }
+    assert flow.unique_id == "192.0.2.5"
+    assert clients.created == [{"host": "192.0.2.5", "mac": "aa:bb:cc:dd:ee:ff", "port": 8102}]
+    assert clients.calls == ["connect", "disconnect"]
+
+
+# --- Connection checks ---
+
+
+@pytest.mark.parametrize(
+    ("connect", "power", "errors", "calls"),
+    [
+        (ConnectResult.OPENED, PowerState.ON, {}, ["connect", "power", "disconnect"]),
+        (ConnectResult.ALREADY_OPEN, PowerState.OFF, {}, ["connect", "power", "disconnect"]),
+        (ConnectResult.OPENED, PowerState.UNKNOWN, {"base": "cannot_connect"}, ["connect", "power", "disconnect"]),
+        (ConnectResult.FAILED, PowerState.ON, {"base": "cannot_connect"}, ["connect", "disconnect"]),
+        (RuntimeError("connect"), PowerState.ON, {"base": "cannot_connect"}, ["connect", "disconnect"]),
+        (ConnectResult.OPENED, OSError("query"), {"base": "cannot_connect"}, ["connect", "power", "disconnect"]),
+    ],
+    ids=["on", "off", "unknown_power", "connect_failed", "connect_raises", "query_raises"],
+)
+async def test_validate_oppo(
+    clients: ClientScript,
+    connect: ConnectResult | Exception,
+    power: PowerState | Exception,
+    errors: dict[str, str],
+    calls: list[str],
+) -> None:
+    """The Oppo check passes only with a connection and a known power state, and always disconnects."""
+    clients.connect = connect
+    clients.power = power
+    assert await OppoUDPConfigFlow._async_validate_oppo(user_input()) == errors
+    assert clients.calls == calls
+
+
+@pytest.mark.parametrize(
+    ("model", "port", "used_port", "remote"),
+    [
+        (MODEL_UDP203, 23, 23, False),
+        (MODEL_UDP203, 2323, 2323, False),
+        (MODEL_BDP83, 23, 19999, True),
+        (MODEL_BDP10X, 23, 48360, True),
+        (MODEL_BDP10X, 2323, 2323, True),
+    ],
+)
+async def test_validate_oppo_port_and_framing(
+    clients: ClientScript, model: str, port: int, used_port: int, remote: bool
+) -> None:
+    """Port 23 of a pre-20X model becomes the port of the model; the check and the entry data use that port."""
+    data = {**user_input(), CONF_MODEL: model, CONF_PORT: port}
+    assert await OppoUDPConfigFlow._async_validate_oppo(data) == {}
+    assert data[CONF_PORT] == used_port
+    assert clients.created == [{"host": "192.0.2.1", "port": used_port, "remote": remote}]
+
+
+def magnetar_input(mac: str | None = "aa:bb:cc:dd:ee:ff", port: int = 23) -> dict[str, Any]:
+    """Return a user step input for a Magnetar player; no MAC key when ``mac`` is None."""
+    data: dict[str, Any] = {CONF_HOST: "192.0.2.5", CONF_PORT: port, CONF_NAME: "M", CONF_MODEL: MODEL_MAGNETAR}
+    if mac is not None:
+        data[CONF_MAC] = mac
+    return data
+
+
+@pytest.mark.parametrize("mac", [None, "", "zz", "aa:bb:cc:dd:ee"])
+async def test_validate_magnetar_bad_mac(clients: ClientScript, mac: str | None) -> None:
+    """A missing or bad MAC address is a form error, and no connection is opened."""
+    assert await OppoUDPConfigFlow._async_validate_magnetar(magnetar_input(mac)) == {CONF_MAC: "invalid_mac"}
+    assert clients.created == []
+    assert clients.calls == []
+
+
+@pytest.mark.parametrize(
+    ("connect", "errors"),
+    [
+        (ConnectResult.OPENED, {}),
+        (ConnectResult.ALREADY_OPEN, {}),
+        (ConnectResult.FAILED, {"base": "cannot_connect"}),
+        (RuntimeError("connect"), {"base": "cannot_connect"}),
+    ],
+    ids=["opened", "already_open", "connect_failed", "connect_raises"],
+)
+async def test_validate_magnetar(
+    clients: ClientScript, connect: ConnectResult | Exception, errors: dict[str, str]
+) -> None:
+    """The Magnetar check passes with a connection, and always disconnects."""
+    clients.connect = connect
+    assert await OppoUDPConfigFlow._async_validate_magnetar(magnetar_input()) == errors
+    assert clients.calls == ["connect", "disconnect"]
+
+
+@pytest.mark.parametrize(("port", "used_port"), [(23, 8102), (8102, 8102), (9000, 9000)])
+async def test_validate_magnetar_port(clients: ClientScript, port: int, used_port: int) -> None:
+    """Port 23 becomes the Magnetar port; the check and the entry data use that port."""
+    data = magnetar_input(port=port)
+    assert await OppoUDPConfigFlow._async_validate_magnetar(data) == {}
+    assert data[CONF_PORT] == used_port
+    assert clients.created == [{"host": "192.0.2.5", "mac": "aa:bb:cc:dd:ee:ff", "port": used_port}]
 
 
 # --- User step ---

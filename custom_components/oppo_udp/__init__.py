@@ -25,8 +25,10 @@ CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 async def async_setup(hass: HomeAssistant, _config: ConfigType) -> bool:
     """Set up the Oppo/Magnetar integration.
 
-    Starts discovery for the whole domain, rather than per config entry, so
-    it also surfaces players before the first one is configured.
+    Starts the legacy OREMOTE probe and the Magnetar probe once for the whole
+    domain. Home Assistant calls this function when it first sets up a config
+    entry of the domain, so the probes run only after one player is set up.
+    Before that, only the SSDP matchers in manifest.json find players.
     """
     await async_start_oppo_discovery(hass)
     start_magnetar_discovery(hass)

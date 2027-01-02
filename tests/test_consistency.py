@@ -1,4 +1,4 @@
-"""Checks that the translation, service and code lists agree."""
+"""Checks that the translation, service, manifest and code lists agree."""
 
 # pyright: reportPrivateUsage=false
 
@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 from typing import Any
 
+from custom_components.oppo_udp.config_flow import _SSDP_MODEL_MAP
 from custom_components.oppo_udp.media_player import _ENTITY_SERVICES
 import yaml
 
@@ -50,6 +51,24 @@ def test_config_flow_keys_have_strings() -> None:
     config = load_json("strings.json")["config"]
     assert errors <= set(config["error"])
     assert aborts <= set(config["abort"])
+
+
+def test_config_flow_steps_have_strings() -> None:
+    """Each form step of config_flow.py has a step method and a string in strings.json, and no string is unused."""
+    source = (COMPONENT / "config_flow.py").read_text(encoding="utf-8")
+    form_steps = set(re.findall(r'step_id="(\w+)"', source))
+    assert form_steps
+    assert form_steps <= set(re.findall(r"async def async_step_(\w+)\(", source))
+    assert form_steps == set(load_json("strings.json")["config"]["step"])
+
+
+def test_ssdp_matchers_equal_model_map() -> None:
+    """The SSDP matchers of manifest.json name the models that ``async_step_ssdp`` knows, each once."""
+    matchers: list[dict[str, str]] = load_json("manifest.json")["ssdp"]
+    assert all(matcher == {"manufacturer": "OPPO", "modelName": matcher["modelName"]} for matcher in matchers)
+    names = [matcher["modelName"] for matcher in matchers]
+    assert len(names) == len(set(names))
+    assert set(names) == set(_SSDP_MODEL_MAP)
 
 
 def test_service_lists_agree() -> None:

@@ -12,8 +12,8 @@ A custom Home Assistant integration for controlling Blu-Ray players via their TC
 - **Media info**: Track name, album, artist, playback position/duration
 - **Extended state attributes**: Disc type, audio type, subtitle type, aspect ratio, 3D status, HDR status, video resolution
 - **Real-time updates**: Oppo/pre-20X players stream detailed status via verbose mode 3; Magnetar players stream real state via a separate push channel (see [Magnetar players](#magnetar-players))
-- **Auto-discovery**: Every supported model can be found automatically on your network (see [Auto-discovery](#auto-discovery))
-- **Custom services**: Dimmer, Pure Audio toggle, on-screen info toggle, audio language cycle, subtitle cycle, zoom cycle (see [Services](#services))
+- **Auto-discovery**: UDP-203/205 and BDP-103/105 are found automatically on your network. BDP-83, BDP-93/95 and Magnetar players are found automatically only after one player is set up (see [Auto-discovery](#auto-discovery))
+- **Custom services**: Dimmer, Pure Audio toggle, on-screen info toggle, audio language cycle, subtitle cycle, zoom cycle, eject, fast forward, fast reverse, power toggle (see [Services](#services))
 - **Automatic reconnection**: Reconnects automatically if the connection is lost
 
 ## Installation
@@ -45,13 +45,18 @@ Manual installs won’t auto-notify updates-watch the repo if you go this route.
 7. Leave the port at the default and the correct port for the selected model is applied automatically (BDP-83: 19999; BDP-93/95/103/105: 48360; UDP-203/205: 23; Magnetar: 8102), or set it explicitly to override.
 8. For Magnetar players, enter the player's MAC address (required, used to wake it on power on).
 
+### Change the address of a player
+
+To change the host, the port or the MAC address (Magnetar only) of a player, go to **Settings** → **Devices & Services**, open the integration and select **Reconfigure** in the menu of the player. When the host or the port changes, the player must be reachable at the new address, or the change is not saved. For a BDP model or a Magnetar player, port 23 is saved as the port of that model. The name and the model cannot be changed there.
+
 ### Auto-discovery
 
-Every supported model can also be found automatically and will show up under **Settings** → **Devices & Services** for you to confirm and add:
+A player that is found automatically shows up under **Settings** → **Devices & Services** for you to confirm and add. Which players are found depends on whether a player of this integration is already set up:
 
-- UDP-203/205 and BDP-103/105 are found via UPnP/SSDP (the same mechanism used for DLNA).
-- All models (BDP-83/93/95/103/105 and UDP-203/205) are also found via a legacy UDP discovery probe - undocumented by Oppo, reverse-engineered from their now-discontinued mobile app.
-- Magnetar players are found via an SSDP-style UDP probe, reverse-engineered from the Magnetar mobile app (Magnetar's own manual doesn't document discovery at all).
+- **Always**: UDP-203/205 and BDP-103/103D/105/105D are found via UPnP/SSDP (the same mechanism used for DLNA).
+- **Only after one player is set up**: BDP-83, BDP-93/95 and Magnetar players. Home Assistant starts the two probes below only when it sets up a player of this integration, so add the first one of these players manually with the steps above. The probes then run at each start of Home Assistant and every 10 minutes.
+  - All Oppo models (BDP-83/93/95/103/105 and UDP-203/205) are found via a legacy UDP discovery probe - undocumented by Oppo, reverse-engineered from their now-discontinued mobile app.
+  - Magnetar players are found via an SSDP-style UDP probe, reverse-engineered from the Magnetar mobile app (Magnetar's own manual doesn't document discovery at all).
 
 None of the non-SSDP mechanisms are officially documented, so if a player doesn't show up, add it manually with the steps above and check that your network allows UDP broadcast/multicast traffic to and from your Home Assistant host.
 
@@ -91,9 +96,18 @@ This integration communicates with the player using the Oppo RS-232 and IP Contr
 
 The integration enables verbose mode 3 (detailed unsolicited status updates) so the player pushes state changes - including playback progress - in real-time without polling. Pre-20X players are polled until the first status update arrives (see [Older Oppo players](#older-oppo-players-bdp-839395103105)).
 
-Pre-20X players additionally expose track name/album/artist via a separate, proprietary HTTP JSON API on port 436 (undocumented by Oppo, reverse-engineered from their BDP-10x MediaControl mobile app). The integration queries it whenever the telnet status updates indicate track/disc info may have changed, and on polls during audio playback while a player sends no status updates.
+Pre-20X players additionally expose track name/album/artist via a separate, proprietary HTTP JSON API on port 436 (undocumented by Oppo, reverse-engineered from their BDP-10x MediaControl mobile app). The integration queries it whenever the telnet status updates indicate track/disc info may have changed, and on polls during audio playback while a player sends no status updates. After three queries in a row with no HTTP reply, the integration skips this query for 10 minutes or until it reconnects to the player.
 
 Magnetar players use a different, undocumented protocol on port 8102 instead (see [Magnetar players](#magnetar-players)).
+
+## Cover art and internet services
+
+For music, the integration looks up the album cover on the internet. This sends the names of what you play to a public service. There is no option to turn this off.
+
+- **What is sent**: the artist name and the album name go to `musicbrainz.org` as a search. When the player reports no album, the artist name and the track name are sent. For a Magnetar player, the track name is the file name when an audio file has no title. Each request has a User-Agent header with the name, the version and the repository URL of this integration. For up to five of the best matches, the integration then asks `coverartarchive.org` if a front cover exists. These requests hold the MusicBrainz release ID and the same User-Agent header, and no names. `coverartarchive.org` can redirect such a request to another server, and the integration follows the redirect.
+- **When**: only when the player reports an artist and an album or track name. For Oppo players, also only when the disc type is CD, HDCD, SACD or DVD-Audio. For Magnetar players, also only when the media type is `cd`, `sacd` or `audio`. A lookup runs when the artist or the album changes. When there is no album, it runs when the artist or the track changes. Nothing is sent for movies.
+- **Cache and rate limit**: results are kept in memory for 3 hours, or for 5 minutes after a failed request, so the same album is not looked up again in that time. The cache holds up to 256 lookups. All players together send at most one request per second to `musicbrainz.org`.
+- **The image**: the integration does not download the image. It sets the entity picture to a `coverartarchive.org` URL. The browser or app that shows the player loads the image from that URL, or asks Home Assistant to load it.
 
 ## Supported Input Sources
 
@@ -161,5 +175,5 @@ target:
 - **Slow responses**: The integration rate-limits commands to 100ms intervals to avoid overwhelming the player.
 - **State not updating**: If the player loses connection, it will automatically attempt to reconnect every 30 seconds.
 - **Magnetar playback status stuck on one value**: The player's `<state>` field (play/pause/stop) isn't documented anywhere and was inferred rather than confirmed against real hardware. If your firmware reports something else, playback status won't update (power, volume and media info still will) - check the Home Assistant log for "Unrecognized Magnetar playback state" and open an issue with the logged value.
-- **Player not found by auto-discovery**: Several of the discovery mechanisms rely on UDP broadcast/multicast reaching your Home Assistant host - check your router/firewall allows that traffic, then add the player manually (see [Configuration](#configuration)).
+- **Player not found by auto-discovery**: Several of the discovery mechanisms rely on UDP broadcast/multicast reaching your Home Assistant host - check your router/firewall allows that traffic, then add the player manually (see [Configuration](#configuration)). BDP-83, BDP-93/95 and Magnetar players are found only after one player is set up (see [Auto-discovery](#auto-discovery)).
 - **No track/album/artist on a pre-20X player**: This is fetched over HTTP from port 436, confirmed only on BDP-103/105. If your player doesn't expose that API, this will silently stay empty - check the Home Assistant log for "Failed to query http://.../getmusicplayinfo".
